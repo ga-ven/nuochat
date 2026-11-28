@@ -1,5 +1,7 @@
+import json
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -7,7 +9,8 @@ from nuochat.stats import ActivityRecord, ActivityStore
 
 
 class StatsTests(unittest.TestCase):
-    def record(self, request_id, status="待审核", auto_send=False, tokens=120):
+    def record(self, request_id, status="待审核", auto_send=False, tokens=120,
+               context_messages=0, recognized_text="", model_input=""):
         return ActivityRecord(
             request_id=request_id,
             timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -21,6 +24,9 @@ class StatsTests(unittest.TestCase):
             completion_tokens=20,
             total_tokens=tokens,
             model="test-model",
+            context_messages=context_messages,
+            recognized_text=recognized_text,
+            model_input=model_input,
         )
 
     def test_records_persist_and_summary_tracks_workload(self):
@@ -49,6 +55,56 @@ class StatsTests(unittest.TestCase):
             store.add(self.record("two"))
             store.add(self.record("three"))
             self.assertEqual([record.request_id for record in store.recent(3)], ["three", "two"])
+
+    def test_diagnostic_details_persist_and_can_be_loaded_by_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stats.json"
+            store = ActivityStore(path)
+            store.add(self.record(
+                "one", context_messages=16,
+                recognized_text="[客户/用户] 客户问题",
+                model_input="[01] system\n规则\n\n[02] user\n客户问题",
+            ))
+            loaded = ActivityStore(path)
+            record = loaded.get("one")
+            self.assertEqual(record.context_messages, 16)
+            self.assertIn("客户问题", record.recognized_text)
+            self.assertIn("[02] user", record.model_input)
+            self.assertIsNone(loaded.get("missing"))
+
+    def test_content_summary_persists_without_storing_file_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stats.json"
+            store = ActivityStore(path)
+            summary = "[文件] 课程.pdf · 1,024 字符"
+            store.add(replace(self.record("one"), content_summary=summary))
+            record = ActivityStore(path).get("one")
+            self.assertEqual(record.content_summary, summary)
+            payload = path.read_text(encoding="utf-8")
+            self.assertIn(summary, payload)
+            self.assertNotIn("base64", payload)
+
+    def test_old_records_load_without_diagnostic_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stats.json"
+            payload = [{
+                "request_id": "old", "timestamp": datetime.now().astimezone().isoformat(),
+                "title": "客户甲", "reply": "回复", "source_text": "问题",
+                "status": "已发送", "auto_send": False, "had_image": False,
+            }]
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            record = ActivityStore(path).get("old")
+            self.assertEqual(record.context_messages, 0)
+            self.assertEqual(record.recognized_text, "")
+            self.assertEqual(record.model_input, "")
+            self.assertEqual(record.content_summary, "")
+
+    def test_generation_failure_is_not_counted_as_generated_reply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ActivityStore(Path(directory) / "stats.json")
+            store.add(replace(self.record("failed", status="生成失败"), reply=""))
+            self.assertEqual(store.summary().today_generated, 0)
+            self.assertEqual(len(store.recent()), 1)
 
     def test_invalid_stats_file_is_ignored(self):
         with tempfile.TemporaryDirectory() as directory:

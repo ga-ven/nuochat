@@ -1,6 +1,7 @@
 import sys
 from pathlib import Path
 
+from nuochat import __exe_name__
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 binary_roots = [
@@ -57,7 +58,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="NuoChat",
+    name=__exe_name__,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

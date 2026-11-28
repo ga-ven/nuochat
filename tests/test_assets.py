@@ -13,6 +13,7 @@ class AssetTests(unittest.TestCase):
         self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
         self.assertEqual(root.attrib["viewBox"], "0 0 512 512")
         self.assertTrue((self.assets / "icon.png").stat().st_size > 1000)
+        self.assertTrue((self.assets / "icon-source.jpeg").stat().st_size > 1000)
 
     def test_windows_icon_contains_required_sizes(self):
         data = (self.assets / "icon.ico").read_bytes()

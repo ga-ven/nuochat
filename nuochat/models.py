@@ -32,6 +32,10 @@ class MessageLine:
     kind: str
     text: str
     y: float
+    left: float = 0.0
+    top: float = 0.0
+    right: float = 0.0
+    bottom: float = 0.0
 
 
 @dataclass(frozen=True)

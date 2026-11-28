@@ -1,6 +1,7 @@
 import ctypes
 import os
 import time
+from contextlib import contextmanager
 from ctypes import wintypes
 
 import cv2
@@ -11,6 +12,19 @@ from .models import ChatArea, WeChatInstance
 u32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 k32 = ctypes.windll.kernel32
+
+_PER_MONITOR_AWARE_V2 = wintypes.HANDLE(-4)
+u32.SetThreadDpiAwarenessContext.argtypes = [wintypes.HANDLE]
+u32.SetThreadDpiAwarenessContext.restype = wintypes.HANDLE
+
+
+@contextmanager
+def per_monitor_dpi():
+    previous = u32.SetThreadDpiAwarenessContext(_PER_MONITOR_AWARE_V2)
+    try:
+        yield
+    finally:
+        u32.SetThreadDpiAwarenessContext(previous)
 
 
 class _BitmapHeader(ctypes.Structure):
@@ -154,7 +168,7 @@ def locate_chat_area(frame):
     if not runs:
         return None
     merged = []
-    maximum_gap = max(12, int(width * 0.03))
+    maximum_gap = max(12, int(width * 0.12))
     for length, start, end in runs:
         if merged and start - merged[-1][2] <= maximum_gap:
             previous_length, previous_start, previous_end = merged[-1]

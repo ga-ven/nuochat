@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -38,7 +39,7 @@ def load_prompt_template(path):
         or data.get("type") != PROMPT_TEMPLATE_TYPE
         or data.get("version") != PROMPT_TEMPLATE_VERSION
     ):
-        raise ValueError("不是有效的 NuoChat 客服模板")
+        raise ValueError("不是有效的糯聊客服模板")
     name = data.get("name")
     prompt = data.get("prompt")
     if not isinstance(name, str) or not isinstance(prompt, str):
@@ -76,12 +77,23 @@ def save_prompt_template(path, name, prompt):
     return target
 
 
+def app_root() -> Path:
+    override = os.environ.get("NUOCHAT_HOME", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent
+        if base.name.casefold() == "dist":
+            return base.parent
+        return base
+    return Path(__file__).resolve().parents[1]
+
+
 def default_config_path() -> Path:
     override = os.environ.get("NUOCHAT_CONFIG", "").strip()
     if override:
         return Path(override).expanduser().resolve()
-    root = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
-    return root / "NuoChat" / "config.json"
+    return app_root() / "config.json"
 
 
 @dataclass(frozen=True)
@@ -99,10 +111,27 @@ class AppConfig:
     training_document_name: str = ""
     training_document_text: str = ""
     temperature: float = 0.4
+    context_messages: int = 16
     monitoring: bool = True
+    dark_mode: bool = False
     keep_awake_when_monitoring: bool = True
+    keep_display_awake_when_monitoring: bool = False
+    pause_when_locked: bool = True
     auto_switch: bool = True
     understand_images: bool = False
+    understand_content: bool = False
+    fetch_links: bool = True
+    understand_articles: bool = True
+    understand_files: bool = True
+    auto_download_files: bool = False
+    received_files_dir: str = ""
+    content_timeout: float = 15.0
+    content_max_bytes: int = 5 * 1024 * 1024
+    content_max_chars: int = 20_000
+    content_max_items: int = 3
+    content_cache_minutes: int = 30
+    article_max_pages: int = 4
+    file_download_wait: float = 10.0
     auto_send: bool = False
     test_mode: bool = False
     reply_groups: bool = True
@@ -120,14 +149,18 @@ class AppConfig:
     @classmethod
     def from_dict(cls, data):
         defaults = cls()
-        for name in ("monitoring", "auto_switch", "understand_images", "auto_send",
+        for name in ("monitoring", "dark_mode", "auto_switch", "understand_images", "auto_send",
                      "test_mode", "reply_groups", "skip_system", "random_reply_delay",
-                     "use_proxy", "keep_awake_when_monitoring"):
+                     "use_proxy", "keep_awake_when_monitoring",
+                     "keep_display_awake_when_monitoring", "pause_when_locked",
+                     "understand_content", "fetch_links", "understand_articles",
+                     "understand_files", "auto_download_files"):
             if name in data and not isinstance(data[name], bool):
                 raise ValueError(f"{name} 必须是 true 或 false")
         for name in ("base_url", "model", "backup_base_url", "backup_model",
                      "fallback_base_url", "fallback_model", "system_prompt",
-                     "training_document_name", "training_document_text", "proxy_url"):
+                     "training_document_name", "training_document_text", "proxy_url",
+                     "received_files_dir"):
             if name in data and not isinstance(data[name], str):
                 raise ValueError(f"{name} 必须是文本")
         values = {}
@@ -147,7 +180,17 @@ class AppConfig:
             training_document_name=config.training_document_name.strip()[:255],
             training_document_text=config.training_document_text.strip(),
             proxy_url=config.proxy_url.strip(),
+            received_files_dir=config.received_files_dir.strip(),
+            content_timeout=min(60.0, max(5.0, float(config.content_timeout))),
+            content_max_bytes=min(20 * 1024 * 1024,
+                                  max(256 * 1024, int(config.content_max_bytes))),
+            content_max_chars=min(50_000, max(2_000, int(config.content_max_chars))),
+            content_max_items=min(5, max(1, int(config.content_max_items))),
+            content_cache_minutes=min(1440, max(0, int(config.content_cache_minutes))),
+            article_max_pages=min(8, max(1, int(config.article_max_pages))),
+            file_download_wait=min(60.0, max(0.0, float(config.file_download_wait))),
             temperature=min(2.0, max(0.0, float(config.temperature))),
+            context_messages=min(100, max(1, int(config.context_messages))),
             scan_interval=min(10.0, max(0.5, float(config.scan_interval))),
             reply_cooldown=min(300.0, max(0.0, float(config.reply_cooldown))),
             random_delay_min=min(300.0, max(0.0, float(config.random_delay_min))),
@@ -155,9 +198,17 @@ class AppConfig:
             hourly_limit=min(1000, max(1, int(config.hourly_limit))),
             request_timeout=min(180.0, max(5.0, float(config.request_timeout))),
             monitoring=bool(config.monitoring),
+            dark_mode=bool(config.dark_mode),
             keep_awake_when_monitoring=bool(config.keep_awake_when_monitoring),
+            keep_display_awake_when_monitoring=bool(config.keep_display_awake_when_monitoring),
+            pause_when_locked=bool(config.pause_when_locked),
             auto_switch=bool(config.auto_switch),
             understand_images=bool(config.understand_images),
+            understand_content=bool(config.understand_content),
+            fetch_links=bool(config.fetch_links),
+            understand_articles=bool(config.understand_articles),
+            understand_files=bool(config.understand_files),
+            auto_download_files=bool(config.auto_download_files),
             auto_send=bool(config.auto_send),
             test_mode=bool(config.test_mode),
             reply_groups=bool(config.reply_groups),

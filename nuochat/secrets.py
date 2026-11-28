@@ -4,14 +4,15 @@ import os
 from ctypes import wintypes
 from pathlib import Path
 
+from .config import default_config_path
+
 
 class _Blob(ctypes.Structure):
     _fields_ = [("size", wintypes.DWORD), ("data", ctypes.c_void_p)]
 
 
 def _secret_path() -> Path:
-    root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    return root / "NuoChat" / "secret.bin"
+    return default_config_path().with_name("secret.bin")
 
 
 def _protect(data: bytes, decrypt=False):

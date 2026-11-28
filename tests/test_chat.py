@@ -28,6 +28,21 @@ class ChatTests(unittest.TestCase):
         )
         self.assertEqual([item.title for item in candidates], [TEST_CHAT_TITLE])
 
+    def test_unread_matching_can_include_current_test_chat(self):
+        rows = [(100, TEST_CHAT_TITLE)]
+        self.assertEqual(
+            match_unread_rows(
+                [100], rows, TEST_CHAT_TITLE, 300, skip_system=False,
+                only_title=TEST_CHAT_TITLE,
+            ),
+            [],
+        )
+        candidates = match_unread_rows(
+            [100], rows, TEST_CHAT_TITLE, 300, skip_system=False,
+            only_title=TEST_CHAT_TITLE, include_current=True,
+        )
+        self.assertEqual([item.title for item in candidates], [TEST_CHAT_TITLE])
+
     def test_unread_matching_finds_test_chat_from_similarly_named_current_chat(self):
         rows = [(100, TEST_CHAT_TITLE), (200, "文件传输助手测试")]
         candidates = match_unread_rows(
@@ -83,6 +98,32 @@ class ChatTests(unittest.TestCase):
         fresh = memory.observe(lines + [MessageLine("in", "新消息", 30)])
         self.assertEqual([line.text for line in fresh], ["新消息"])
         self.assertEqual(memory.observe(lines + [MessageLine("in", "新消息", 30)]), [])
+
+    def test_memory_preview_does_not_consume_new_messages(self):
+        memory = ConversationMemory()
+        memory.initialized = True
+        memory.floor_y = 10
+        line = MessageLine("in", "新消息", 20)
+        duplicate = MessageLine("in", "新消息", 30)
+        self.assertEqual(memory.preview([line, duplicate]), [line])
+        self.assertEqual(memory.seen, set())
+        self.assertEqual(memory.emitted, set())
+        self.assertEqual(memory.floor_y, 10)
+        self.assertEqual(memory.observe([line, duplicate]), [line])
+        self.assertEqual(memory.preview([line, duplicate]), [])
+
+    def test_image_preview_does_not_consume_new_images(self):
+        memory = ConversationMemory()
+        memory.images_initialized = True
+        memory.image_floor_y = 10
+        image = ChatImage("in", 20, b"new-image")
+        duplicate = ChatImage("in", 30, b"new-image")
+        self.assertEqual(memory.preview_images([image, duplicate]), [image])
+        self.assertEqual(memory.image_seen, set())
+        self.assertEqual(memory.image_emitted, set())
+        self.assertEqual(memory.image_floor_y, 10)
+        self.assertEqual(memory.observe_images([image, duplicate]), [image])
+        self.assertEqual(memory.preview_images([image, duplicate]), [])
 
     def test_memory_unread_emits_latest_once(self):
         memory = ConversationMemory()

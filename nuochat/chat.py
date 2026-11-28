@@ -36,7 +36,7 @@ def message_key(text: str) -> str:
 
 
 def match_unread_rows(badge_rows, ocr_rows, current_title: str, x0: int,
-                      skip_system=True, only_title=None):
+                      skip_system=True, only_title=None, include_current=False):
     tolerance = max(24, int(x0 * 0.12))
     current = normalize_title(current_title)
     candidates = []
@@ -62,7 +62,7 @@ def match_unread_rows(badge_rows, ocr_rows, current_title: str, x0: int,
         if only_title and normalized != normalize_title(only_title):
             continue
         if only_title:
-            if current == normalized:
+            if not include_current and current == normalized:
                 continue
         elif current and (current.startswith(normalized) or normalized.startswith(current)):
             continue
@@ -113,7 +113,7 @@ class ConversationMemory:
         self.image_seen = set()
         self.image_emitted = set()
 
-    def observe(self, lines, allow_latest=False):
+    def _fresh_text(self, lines, allow_latest=False):
         incoming = sorted((line for line in lines if line.kind == "in"), key=lambda line: line.y)
         fresh = []
         if not self.initialized:
@@ -122,22 +122,30 @@ class ConversationMemory:
                 key = message_key(last.text)
                 if key not in self.emitted:
                     fresh.append(last)
-                    self.emitted.add(key)
-            self.initialized = True
         else:
+            pending = set(self.emitted)
             for line in incoming:
                 key = message_key(line.text)
-                if line.y > self.floor_y and key not in self.seen and key not in self.emitted:
+                if line.y > self.floor_y and key not in self.seen and key not in pending:
                     fresh.append(line)
-                    self.emitted.add(key)
-        self.seen.update(message_key(line.text) for line in incoming)
+                    pending.add(key)
+        return fresh
+
+    def preview(self, lines, allow_latest=False):
+        return self._fresh_text(lines, allow_latest=allow_latest)
+
+    def observe(self, lines, allow_latest=False):
+        fresh = self._fresh_text(lines, allow_latest=allow_latest)
+        self.emitted.update(message_key(line.text) for line in fresh)
+        self.seen.update(message_key(line.text) for line in lines if line.kind == "in")
+        self.initialized = True
         if lines:
             self.floor_y = max(self.floor_y, max(float(line.y) for line in lines))
         if len(self.seen) > 500:
             self.seen = set(list(self.seen)[-400:])
         return fresh
 
-    def observe_images(self, images, allow_latest=False):
+    def _fresh_images(self, images, allow_latest=False):
         incoming = sorted((image for image in images if image.kind == "in"),
                           key=lambda image: image.y)
         fresh = []
@@ -147,16 +155,25 @@ class ConversationMemory:
                 key = hashlib.sha1(last.data).hexdigest()
                 if key not in self.image_emitted:
                     fresh.append(last)
-                    self.image_emitted.add(key)
-            self.images_initialized = True
         else:
+            pending = set(self.image_emitted)
             for image in incoming:
                 key = hashlib.sha1(image.data).hexdigest()
                 if image.y > self.image_floor_y and key not in self.image_seen \
-                        and key not in self.image_emitted:
+                        and key not in pending:
                     fresh.append(image)
-                    self.image_emitted.add(key)
-        self.image_seen.update(hashlib.sha1(image.data).hexdigest() for image in incoming)
+                    pending.add(key)
+        return fresh
+
+    def preview_images(self, images, allow_latest=False):
+        return self._fresh_images(images, allow_latest=allow_latest)
+
+    def observe_images(self, images, allow_latest=False):
+        fresh = self._fresh_images(images, allow_latest=allow_latest)
+        self.image_emitted.update(hashlib.sha1(image.data).hexdigest() for image in fresh)
+        self.image_seen.update(
+            hashlib.sha1(image.data).hexdigest() for image in images if image.kind == "in")
+        self.images_initialized = True
         if images:
             self.image_floor_y = max(self.image_floor_y,
                                      max(float(image.y) for image in images))

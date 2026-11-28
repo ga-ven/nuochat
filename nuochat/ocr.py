@@ -157,7 +157,7 @@ class WeChatOCR:
                     and minimum_side <= box_height <= int(height * 0.55)
                     and 0.45 <= box_width / box_height <= 3.0
                     and x >= margin and x + box_width <= width - margin
-                    and y >= 8 and y + box_height <= height - 8):
+                    and y >= 0 and y + box_height <= height - 8):
                 candidates.append((box_width * box_height, x, y, box_width, box_height))
         found = []
         found_images = []
@@ -197,16 +197,16 @@ class WeChatOCR:
             bounds = _bounds(box)
             if not bounds or not text or bounds[2] - bounds[0] < bubble_width:
                 continue
-            left, top, _, bottom = (int(value) for value in bounds)
+            left, top, right, bottom = (int(value) for value in bounds)
             center_x = area.x0 + int(crop.shape[1] * 0.45)
             kind = "in" if left < center_x else "out"
-            bubbles.append((int((top + bottom) / 2), left, bottom - top, text, kind))
+            bubbles.append((int((top + bottom) / 2), left, top, right, bottom, text, kind))
         if not bubbles:
             return []
-        median_height = float(np.median([item[2] for item in bubbles]))
+        median_height = float(np.median([item[4] - item[2] for item in bubbles]))
         groups = []
         for bubble in sorted(bubbles, key=lambda item: item[0]):
-            if (groups and bubble[4] == groups[-1][-1][4]
+            if (groups and bubble[6] == groups[-1][-1][6]
                     and bubble[0] - groups[-1][-1][0] <= max(6, median_height * 1.15)):
                 groups[-1].append(bubble)
             else:
@@ -215,7 +215,33 @@ class WeChatOCR:
         for group in groups:
             members = sorted(group, key=lambda item: item[1])
             lines.append(MessageLine(
-                members[0][4], " ".join(item[3] for item in members),
+                members[0][6], " ".join(item[5] for item in members),
                 float(members[0][0] + area.y_top),
+                float(min(item[1] for item in members) + area.x0),
+                float(min(item[2] for item in members) + area.y_top),
+                float(max(item[3] for item in members) + area.x0),
+                float(max(item[4] for item in members) + area.y_top),
             ))
         return lines
+
+    def document_text(self, frame, left=0, top=0, right=None, bottom=None):
+        height, width = frame.shape[:2]
+        left = max(0, int(left))
+        top = max(0, int(top))
+        right = min(width, int(right if right is not None else width))
+        bottom = min(height, int(bottom if bottom is not None else height))
+        if right - left < 40 or bottom - top < 30:
+            return ""
+        crop = frame[top:bottom, left:right]
+        scale = 2 if crop.shape[0] <= 60 else 1
+        prepared = _region(crop)
+        if scale != 1:
+            prepared = cv2.resize(prepared, None, fx=scale, fy=scale,
+                                  interpolation=cv2.INTER_CUBIC)
+        result, _ = self.reader(prepared, use_cls=False)
+        detected = []
+        for box, text, score in result or []:
+            bounds = _bounds(box)
+            if bounds and text.strip() and score >= 0.45:
+                detected.append((bounds[1] / scale, text.strip(), bounds[3] / scale))
+        return "\n".join("".join(line[1]) for line in _by_line(detected, padding=4))

@@ -8,9 +8,14 @@ build/
 dist/
 *.spec.bak
 config.json
+config.json.*
+stats.json
+stats.json.*
 .env
 secret.bin
 *.log
 *.nuochat-template.json
+received-files/
+e2e-test-files/
 Thumbs.db
 Desktop.ini

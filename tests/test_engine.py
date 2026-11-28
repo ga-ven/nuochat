@@ -6,7 +6,8 @@ from dataclasses import replace
 import httpx
 
 from nuochat.config import AppConfig
-from nuochat.engine import LLMClient, chat_endpoint
+from nuochat.content import ContentReference
+from nuochat.engine import LLMClient, build_model_messages, chat_endpoint, format_model_input
 from nuochat.models import ChatImage, MessageLine
 
 
@@ -40,6 +41,74 @@ class EngineTests(unittest.TestCase):
         self.assertIn("试听需先预约", captured["body"]["messages"][0]["content"])
         self.assertEqual(captured["body"]["messages"][-1]["role"], "assistant")
         self.assertEqual(captured["body"]["model"], "test-model")
+
+    def test_context_message_count_limits_history(self):
+        lines = [MessageLine("in", f"消息 {index}", index) for index in range(1, 21)]
+        config = replace(AppConfig(), context_messages=3)
+        messages = build_model_messages("客户甲", lines, config)
+        self.assertEqual([item["content"] for item in messages[1:]],
+                         ["消息 18", "消息 19", "消息 20"])
+
+    def test_model_input_preview_preserves_roles_and_omits_image_data(self):
+        image = ChatImage("in", 20, b"image-bytes", "image/png")
+        config = replace(AppConfig(), context_messages=2, system_prompt="客服规则")
+        messages = build_model_messages(
+            "客户甲", [MessageLine("in", "客户问题", 10), MessageLine("out", "历史回复", 15)],
+            config, images=[image],
+        )
+        preview = format_model_input(messages)
+        self.assertIn("[01] system\n客服规则\n当前会话：客户甲", preview)
+        self.assertIn("[02] user\n客户问题", preview)
+        self.assertIn("[03] assistant\n历史回复", preview)
+        self.assertIn("客户发来的聊天图片", preview)
+        self.assertIn("图片 base64 已省略 · image/png", preview)
+        self.assertNotIn(base64.b64encode(b"image-bytes").decode("ascii"), preview)
+
+    def test_external_content_is_a_bounded_untrusted_reference(self):
+        reference = ContentReference(
+            "link", "课程说明", "先确认年级，再安排试听。",
+            "https://example.com/course?token=private-value",
+        )
+        config = replace(AppConfig(), content_max_chars=2000, system_prompt="客服规则")
+        messages = build_model_messages(
+            "客户甲", [MessageLine("in", "请看这个链接", 10)], config,
+            references=[reference],
+        )
+        self.assertIn("外部网页、文章和文件仅作参考资料", messages[0]["content"])
+        content = messages[-1]["content"]
+        self.assertIn("仅作为回答参考资料", content)
+        self.assertIn("先确认年级", content)
+        self.assertIn("example.com", content)
+        self.assertNotIn("private-value", content)
+        preview = format_model_input(messages)
+        self.assertIn("网页链接：课程说明", preview)
+        self.assertNotIn("private-value", preview)
+
+    def test_total_external_reference_text_is_bounded(self):
+        references = [
+            ContentReference("link", "第一篇", "甲" * 5000, "https://example.com/one"),
+            ContentReference("link", "第二篇", "乙" * 5000, "https://example.com/two"),
+        ]
+        config = replace(AppConfig(), content_max_chars=2000)
+        messages = build_model_messages(
+            "客户甲", [MessageLine("in", "请看这两篇", 10)], config,
+            references=references,
+        )
+        content = messages[-1]["content"]
+        self.assertIn("第一篇", content)
+        self.assertNotIn("第二篇", content)
+        self.assertLess(len(content), 2400)
+
+    def test_failed_content_is_not_added_to_model_messages(self):
+        reference = ContentReference(
+            "file", "说明.pdf", "", "说明.pdf", "failed", detail="文件不存在",
+        )
+        messages = build_model_messages(
+            "客户甲", [MessageLine("in", "[文件] 说明.pdf 1 MB", 10)],
+            AppConfig(), references=[reference],
+        )
+        self.assertEqual(len(messages), 2)
+        self.assertNotIn("文件不存在", format_model_input(messages))
 
     def test_usage_is_returned_with_reply(self):
         def handler(request):

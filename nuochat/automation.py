@@ -40,6 +40,52 @@ def click_row(instance_id, y):
     time.sleep(0.14)
 
 
+def _frame_point(instance, x, y):
+    point = wintypes.POINT(instance.left + int(x), instance.top + int(y))
+    if not u32.ScreenToClient(instance.hwnd, ctypes.byref(point)):
+        raise RuntimeError("无法定位聊天窗口内容位置")
+    return point.x, point.y
+
+
+def click_message(instance_id, x, y):
+    previous = u32.SetThreadDpiAwarenessContext(_PER_MONITOR_AWARE_V2)
+    try:
+        instance = resolve_instance(instance_id)
+        client_x, client_y = _frame_point(instance, x, y)
+        packed = (int(client_y) << 16) | (int(client_x) & 0xFFFF)
+        for message, flags in ((0x0201, 1), (0x0202, 0)):
+            _post_message(instance.hwnd, message, flags, packed)
+    finally:
+        u32.SetThreadDpiAwarenessContext(previous)
+    time.sleep(0.18)
+
+
+def scroll_window(instance_id, x, y, clicks=-3):
+    previous = u32.SetThreadDpiAwarenessContext(_PER_MONITOR_AWARE_V2)
+    try:
+        instance = resolve_instance(instance_id)
+        client_x, client_y = _frame_point(instance, x, y)
+        packed = (int(client_y) << 16) | (int(client_x) & 0xFFFF)
+        wheel = ((int(clicks) * 120) & 0xFFFF) << 16
+        _post_message(instance.hwnd, 0x020A, wheel, packed)
+    finally:
+        u32.SetThreadDpiAwarenessContext(previous)
+
+
+def press_escape(instance_id):
+    instance = resolve_instance(instance_id)
+    _window_key(instance.hwnd, 0x1B)
+    _window_key(instance.hwnd, 0x1B, key_up=True)
+
+
+def press_back(instance_id):
+    instance = resolve_instance(instance_id)
+    _window_key(instance.hwnd, 0x12)
+    _window_key(instance.hwnd, 0x25)
+    _window_key(instance.hwnd, 0x25, key_up=True)
+    _window_key(instance.hwnd, 0x12, key_up=True)
+
+
 def _input_position(instance, area):
     height = instance.height
     if 0 < area.y_in <= height and area.y_in < height - 20:

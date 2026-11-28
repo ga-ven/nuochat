@@ -25,6 +25,10 @@ class ActivityRecord:
     completion_tokens: int = 0
     total_tokens: int = 0
     model: str = ""
+    context_messages: int = 0
+    recognized_text: str = ""
+    model_input: str = ""
+    content_summary: str = ""
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,10 @@ class ActivityStore:
                     completion_tokens=max(0, int(item.get("completion_tokens", 0))),
                     total_tokens=max(0, int(item.get("total_tokens", 0))),
                     model=str(item.get("model", "")),
+                    context_messages=max(0, int(item.get("context_messages", 0))),
+                    recognized_text=str(item.get("recognized_text", "")),
+                    model_input=str(item.get("model_input", "")),
+                    content_summary=str(item.get("content_summary", "")),
                 ))
             except (KeyError, TypeError, ValueError):
                 continue
@@ -128,12 +136,17 @@ class ActivityStore:
     def recent(self, limit=8):
         return list(reversed(self._records[-limit:]))
 
+    def get(self, request_id):
+        return next((record for record in reversed(self._records)
+                     if record.request_id == request_id), None)
+
     def summary(self, today=None):
         today = today or datetime.now().astimezone().date()
         today_records = [record for record in self._records if _record_date(record) == today]
+        generated = [record for record in today_records if record.reply]
         sent = [record for record in today_records if record.status == "已发送"]
         return ActivitySummary(
-            today_generated=len(today_records),
+            today_generated=len(generated),
             today_sent=len(sent),
             today_auto_sent=sum(record.auto_send for record in sent),
             today_manual_sent=sum(not record.auto_send for record in sent),

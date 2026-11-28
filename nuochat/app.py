@@ -2,8 +2,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Qt, QTimer
-from PySide6.QtGui import QIcon, QTextCursor
+from PySide6.QtCore import QThread, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -21,8 +21,143 @@ from .config import (
 )
 from .secrets import SecretStore
 from .stats import PENDING_STATUSES, ActivityStore, default_stats_path
+from .power import (
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, register_session_notifications,
+    session_change_state, unregister_session_notifications,
+)
 from .training import MAX_TRAINING_CHARS, load_training_document
 from .worker import CopilotWorker
+
+
+THEME_COLORS = {
+    False: {
+        "window": "#f3f6f4", "surface": "#ffffff", "surface_alt": "#f4f9f6",
+        "input": "#fbfdfb", "border": "#dce5df", "input_border": "#cbd8d0",
+        "text": "#18231e", "muted": "#63736b", "title": "#174c37",
+        "accent": "#256c4e", "accent_hover": "#1d5b41", "accent_text": "#ffffff",
+        "selected": "#e3efe8", "selected_text": "#174c37", "item_border": "#edf2ef",
+        "status_bg": "#e3efe8", "status_text": "#215a42",
+        "warning_bg": "#f7ead7", "warning_text": "#805b21",
+        "disabled": "#aebdb4", "disabled_text": "#78867e",
+        "version_bg": "#e3efe8", "version_text": "#4a6b5b",
+        "tab_bg": "#e8efea", "scroll_track": "#edf2ef", "scroll_handle": "#b8c8be",
+    },
+    True: {
+        "window": "#161b18", "surface": "#202722", "surface_alt": "#27312a",
+        "input": "#1b221d", "border": "#35433a", "input_border": "#3d4b41",
+        "text": "#e8efea", "muted": "#9aaba0", "title": "#8bd3ab",
+        "accent": "#57b786", "accent_hover": "#49a575", "accent_text": "#102219",
+        "selected": "#2f5d43", "selected_text": "#dff5e7", "item_border": "#2a352d",
+        "status_bg": "#233c2e", "status_text": "#a9e0be",
+        "warning_bg": "#473823", "warning_text": "#f2cd8a",
+        "disabled": "#39443d", "disabled_text": "#738078",
+        "version_bg": "#263d30", "version_text": "#a9e0be",
+        "tab_bg": "#1a211c", "scroll_track": "#161b18", "scroll_handle": "#3a493f",
+    },
+}
+
+
+def build_stylesheet(dark_mode=False):
+    colors = THEME_COLORS[bool(dark_mode)]
+    return f"""
+        QMainWindow, QDialog, QWidget {{ background: {colors['window']}; color: {colors['text']}; }}
+        QGroupBox {{ background: {colors['surface']}; border: 1px solid {colors['border']};
+                     border-radius: 8px; margin-top: 10px; padding: 12px; font-weight: 600; }}
+        QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 4px;
+                           color: {colors['title']}; }}
+        QLabel#title {{ font-size: 23px; font-weight: 700; color: {colors['title']}; }}
+        QLabel#version {{ color: {colors['version_text']}; background: {colors['version_bg']};
+                         border-radius: 9px; padding: 2px 8px; font-size: 12px; font-weight: 600; }}
+        QLabel#subtitle, QLabel#hint {{ color: {colors['muted']}; }}
+        QLabel#status {{ background: {colors['status_bg']}; border-radius: 6px; padding: 9px;
+                        color: {colors['status_text']}; font-weight: 600; }}
+        QLabel#status[connected="true"] {{ background: {colors['status_bg']};
+                                          color: {colors['status_text']}; }}
+        QLabel#status[connected="false"] {{ background: {colors['warning_bg']};
+                                           color: {colors['warning_text']}; }}
+        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {{
+            background: {colors['input']}; border: 1px solid {colors['input_border']};
+            border-radius: 5px; padding: 5px; selection-background-color: {colors['accent']};
+            selection-color: {colors['accent_text']}; }}
+        QComboBox QAbstractItemView {{ background: {colors['surface']}; color: {colors['text']};
+                                      border: 1px solid {colors['border']};
+                                      selection-background-color: {colors['selected']};
+                                      selection-color: {colors['selected_text']}; }}
+        QPushButton {{ background: {colors['accent']}; color: {colors['accent_text']}; border: 0;
+                      border-radius: 5px; padding: 7px 16px; min-height: 22px; font-weight: 600; }}
+        QPushButton:hover {{ background: {colors['accent_hover']}; }}
+        QPushButton:pressed {{ background: {colors['accent_hover']}; }}
+        QPushButton:disabled {{ background: {colors['disabled']}; color: {colors['disabled_text']}; }}
+        QPushButton#themeButton {{ background: transparent; color: {colors['muted']};
+                                  border: 1px solid {colors['border']}; padding: 6px 12px; }}
+        QPushButton#themeButton:hover {{ background: {colors['surface_alt']}; color: {colors['text']}; }}
+        QPushButton#themeButton:checked {{ background: {colors['selected']};
+                                          color: {colors['title']}; border-color: {colors['accent']}; }}
+        QLabel#saveStatus[state="success"] {{ color: {colors['accent']}; font-weight: 600; }}
+        QLabel#saveStatus[state="error"] {{ color: {colors['warning_text']}; font-weight: 600; }}
+        QPushButton#saveAllButton[feedback="success"] {{ background: {colors['accent']}; }}
+        QPushButton#saveAllButton[feedback="error"] {{ background: {colors['warning_text']}; }}
+        QCheckBox {{ spacing: 6px; }}
+        QFrame#statCard {{ background: {colors['surface_alt']}; border: 1px solid {colors['border']};
+                          border-radius: 7px; }}
+        QLabel#statCaption {{ color: {colors['muted']}; font-size: 12px; }}
+        QLabel#statValue {{ color: {colors['title']}; font-size: 22px; font-weight: 700; }}
+        QListWidget {{ background: {colors['input']}; border: 1px solid {colors['border']};
+                      border-radius: 6px; }}
+        QListWidget::item {{ padding: 5px 7px; border-bottom: 1px solid {colors['item_border']}; }}
+        QListWidget::item:hover {{ background: {colors['surface_alt']}; }}
+        QListWidget::item:selected {{ background: {colors['selected']}; color: {colors['selected_text']}; }}
+        QTabWidget::pane {{ border: 1px solid {colors['border']}; background: {colors['surface']}; }}
+        QTabBar::tab {{ background: {colors['tab_bg']}; color: {colors['muted']};
+                       padding: 8px 14px; border: 1px solid {colors['border']};
+                       border-bottom: none; border-top-left-radius: 5px; border-top-right-radius: 5px; }}
+        QTabBar::tab:selected {{ background: {colors['surface']}; color: {colors['title']}; }}
+        QTabBar::tab:hover {{ color: {colors['text']}; }}
+        QScrollBar:vertical {{ background: {colors['scroll_track']}; width: 12px; margin: 0; }}
+        QScrollBar::handle:vertical {{ background: {colors['scroll_handle']};
+                                      min-height: 24px; border-radius: 5px; }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
+        QScrollBar:horizontal {{ background: {colors['scroll_track']}; height: 12px; margin: 0; }}
+        QScrollBar::handle:horizontal {{ background: {colors['scroll_handle']};
+                                        min-width: 24px; border-radius: 5px; }}
+        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+        QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: none; }}
+        QSplitter::handle {{ background: {colors['border']}; }}
+        QToolTip {{ background: {colors['surface_alt']}; color: {colors['text']};
+                    border: 1px solid {colors['border']}; padding: 4px; }}
+    """
+
+
+def build_palette(dark_mode=False):
+    app = QApplication.instance()
+    palette = app.style().standardPalette() if app is not None else QPalette()
+    if not dark_mode:
+        return palette
+    colors = THEME_COLORS[True]
+    roles = {
+        QPalette.Window: "window", QPalette.Base: "input", QPalette.AlternateBase: "surface_alt",
+        QPalette.WindowText: "text", QPalette.Text: "text", QPalette.Button: "surface_alt",
+        QPalette.ButtonText: "text", QPalette.Highlight: "accent",
+        QPalette.HighlightedText: "accent_text", QPalette.ToolTipBase: "surface_alt",
+        QPalette.ToolTipText: "text", QPalette.PlaceholderText: "muted", QPalette.Link: "title",
+        QPalette.LinkVisited: "title", QPalette.Light: "surface", QPalette.Midlight: "border",
+        QPalette.Mid: "input_border", QPalette.Dark: "window", QPalette.Shadow: "window",
+    }
+    for role, name in roles.items():
+        palette.setColor(role, QColor(colors[name]))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText, QPalette.PlaceholderText):
+        palette.setColor(QPalette.Disabled, role, QColor(colors["disabled_text"]))
+    palette.setColor(QPalette.Disabled, QPalette.Base, QColor(colors["window"]))
+    palette.setColor(QPalette.Disabled, QPalette.Button, QColor(colors["disabled"]))
+    return palette
+
+
+def apply_theme(app, dark_mode=False):
+    if app is None:
+        return
+    app.setPalette(build_palette(bool(dark_mode)))
+    app.setStyleSheet(build_stylesheet(bool(dark_mode)))
 
 
 class CopilotWindow(QMainWindow):
@@ -49,10 +184,17 @@ class CopilotWindow(QMainWindow):
         self.activity_store = ActivityStore()
         self.pending_activity_ids = set()
         self.settings_dialog = None
+        self.dark_mode = False
+        self._connected = False
+        self._base_config = AppConfig()
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(700)
         self.save_timer.timeout.connect(self._save_silently)
+        self.save_feedback_timer = QTimer(self)
+        self.save_feedback_timer.setSingleShot(True)
+        self.save_feedback_timer.setInterval(1800)
+        self.save_feedback_timer.timeout.connect(self._restore_save_button)
         self._loading = True
         self.worker = CopilotWorker()
         self.thread = QThread(self)
@@ -69,8 +211,20 @@ class CopilotWindow(QMainWindow):
         self.worker.signals.connected.connect(self._set_connected)
         self._build_ui()
         self._load()
+        self._session_notifications_registered = register_session_notifications(self.winId())
+        if not self._session_notifications_registered:
+            self._append_log("系统", "无法注册 Windows 锁屏通知，锁屏自动暂停不可用")
         self.thread.start()
         self.worker.configure(self._collect_config(), self.api_keys)
+
+    def nativeEvent(self, eventType, message):
+        if eventType == "windows_generic_MSG":
+            state = session_change_state(message)
+            if state == WTS_SESSION_LOCK:
+                self.worker.set_session_locked(True)
+            elif state == WTS_SESSION_UNLOCK:
+                self.worker.set_session_locked(False)
+        return False, 0
 
     def _build_ui(self):
         root = QWidget()
@@ -95,6 +249,12 @@ class CopilotWindow(QMainWindow):
         header.addWidget(title)
         header.addWidget(version, 0, Qt.AlignVCenter)
         header.addStretch()
+        self.dark_mode_button = QPushButton("深色模式")
+        self.dark_mode_button.setObjectName("themeButton")
+        self.dark_mode_button.setCheckable(True)
+        self.dark_mode_button.setToolTip("切换深色/浅色界面，选择会自动保存")
+        self.dark_mode_button.toggled.connect(self._dark_mode_toggled)
+        header.addWidget(self.dark_mode_button)
         self.settings_button = QPushButton("设置")
         self.settings_button.clicked.connect(self._open_settings)
         header.addWidget(self.settings_button)
@@ -103,6 +263,7 @@ class CopilotWindow(QMainWindow):
 
         self.status = QLabel("正在初始化…")
         self.status.setObjectName("status")
+        self.status.setProperty("connected", False)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
@@ -151,6 +312,7 @@ class CopilotWindow(QMainWindow):
             ("模型通道", self._channels_tab()),
             ("提示词与模板", self._prompt_tab()),
             ("频率与连接", self._limits_tab()),
+            ("内容理解", self._content_tab()),
             ("安全说明", self._safety_tab()),
         )
 
@@ -186,8 +348,17 @@ class CopilotWindow(QMainWindow):
         self.activity_list.setMinimumHeight(74)
         self.activity_list.setMaximumHeight(124)
         self.activity_list.setSpacing(2)
-        self.activity_list.setToolTip("只显示最近 8 条生成、发送或审核记录")
+        self.activity_list.setToolTip("只显示最近 8 条记录，双击可查看识别结果与模型输入")
+        self.activity_list.itemDoubleClicked.connect(self._show_activity_detail)
         overview_layout.addWidget(self.activity_list)
+        activity_actions = QHBoxLayout()
+        self.activity_detail_button = QPushButton("查看识别与模型输入")
+        self.activity_detail_button.clicked.connect(lambda: self._show_activity_detail())
+        activity_actions.addWidget(self.activity_detail_button)
+        activity_hint = QLabel("选择一条记录后查看；最新记录为默认选项。")
+        activity_hint.setObjectName("hint")
+        activity_actions.addWidget(activity_hint, 1)
+        overview_layout.addLayout(activity_actions)
 
         review = QGroupBox("待审核回复")
         review_layout = QHBoxLayout(review)
@@ -238,31 +409,42 @@ class CopilotWindow(QMainWindow):
         layout.addWidget(main_splitter, 1)
         self._refresh_overview()
 
-        self.setStyleSheet("""
-            QMainWindow, QWidget { background: #f3f6f4; color: #18231e; }
-            QGroupBox { background: white; border: 1px solid #dce5df; border-radius: 8px;
-                        margin-top: 10px; padding: 12px; font-weight: 600; }
-            QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 4px; color: #1e5b42; }
-            QLabel#title { font-size: 23px; font-weight: 700; color: #174c37; }
-            QLabel#version { color: #4a6b5b; background: #e3efe8; border-radius: 9px;
-                             padding: 2px 8px; font-size: 12px; font-weight: 600; }
-            QLabel#subtitle, QLabel#hint { color: #63736b; }
-            QLabel#status { background: #e3efe8; border-radius: 6px; padding: 9px;
-                            color: #215a42; font-weight: 600; }
-            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {
-                background: #fbfdfb; border: 1px solid #cbd8d0; border-radius: 5px; padding: 5px; }
-            QPushButton { background: #256c4e; color: white; border: 0; border-radius: 5px;
-                          padding: 7px 16px; min-height: 22px; font-weight: 600; }
-            QPushButton:hover { background: #1d5b41; }
-            QPushButton:disabled { background: #aebdb4; }
-            QFrame#statCard { background: #f4f9f6; border: 1px solid #d8e6dd; border-radius: 7px; }
-            QLabel#statCaption { color: #63736b; font-size: 12px; }
-            QLabel#statValue { color: #174c37; font-size: 22px; font-weight: 700; }
-            QListWidget { background: #fbfdfb; border: 1px solid #dce5df; border-radius: 6px; }
-            QListWidget::item { padding: 5px 7px; border-bottom: 1px solid #edf2ef; }
-            QListWidget::item:selected { background: #e3efe8; color: #174c37; }
-            QDialog { background: #f3f6f4; }
-        """)
+        apply_theme(QApplication.instance(), self.dark_mode)
+
+    def _apply_theme(self):
+        self.dark_mode_button.blockSignals(True)
+        try:
+            self.dark_mode_button.setChecked(self.dark_mode)
+            self.dark_mode_button.setText("浅色模式" if self.dark_mode else "深色模式")
+            self.dark_mode_button.setToolTip(
+                "点击切换为浅色界面，选择会自动保存" if self.dark_mode
+                else "点击切换为深色界面，选择会自动保存"
+            )
+        finally:
+            self.dark_mode_button.blockSignals(False)
+        apply_theme(QApplication.instance(), self.dark_mode)
+        self._apply_windows_title_bar_theme()
+
+    def _apply_windows_title_bar_theme(self):
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            value = ctypes.c_int(1 if self.dark_mode else 0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(int(self.winId())), 20, ctypes.byref(value), ctypes.sizeof(value),
+            )
+        except (AttributeError, OSError):
+            pass
+
+    def _dark_mode_toggled(self, checked):
+        if self._loading:
+            return
+        self.dark_mode = bool(checked)
+        self._apply_theme()
+        self._schedule_save()
 
     def _channels_tab(self):
         widget = QWidget()
@@ -391,7 +573,24 @@ class CopilotWindow(QMainWindow):
         test_hint.setObjectName("hint")
         test_hint.setWordWrap(True)
         self.keep_awake = QCheckBox("监听时阻止系统睡眠（允许息屏）")
+        self.keep_awake.setObjectName("keepAwakeCheckBox")
         self.keep_awake.setToolTip("只阻止系统睡眠，不会阻止显示器关闭；锁屏或手动睡眠仍可能中断")
+        self.keep_display_awake = QCheckBox("监听时保持显示器唤醒（屏幕常亮）")
+        self.keep_display_awake.setObjectName("keepDisplayAwakeCheckBox")
+        self.keep_display_awake.setToolTip(
+            "同时阻止显示器自动关闭，会增加耗电；不能阻止手动锁屏或企业安全策略")
+        self.keep_display_awake.setEnabled(False)
+        self.keep_awake.stateChanged.connect(
+            lambda state: self.keep_display_awake.setEnabled(bool(state)))
+        self.pause_when_locked = QCheckBox("锁屏时自动暂停，解锁后继续")
+        self.pause_when_locked.setObjectName("pauseWhenLockedCheckBox")
+        self.pause_when_locked.setToolTip(
+            "通过 Windows 会话通知暂停扫描、切换和发送；不会绕过锁屏安全桌面")
+        self.open_signin_settings_button = QPushButton("打开 Windows 登录选项")
+        self.open_signin_settings_button.setObjectName("openSigninSettingsButton")
+        self.open_signin_settings_button.setToolTip(
+            "手动设置 Windows 离开后是否自动锁屏；糯聊不会静默修改系统安全策略")
+        self.open_signin_settings_button.clicked.connect(self._open_windows_signin_settings)
         self.understand_images = QCheckBox("理解聊天图片（需要视觉模型）")
         self.understand_images.setToolTip("提取最近 3 张聊天图片并发送到当前配置的大模型通道")
         image_hint = QLabel(
@@ -400,6 +599,12 @@ class CopilotWindow(QMainWindow):
         )
         image_hint.setObjectName("hint")
         image_hint.setWordWrap(True)
+        self.context_messages = QSpinBox()
+        self.context_messages.setObjectName("contextMessagesSpinBox")
+        self.context_messages.setRange(1, 100)
+        self.context_messages.setValue(AppConfig().context_messages)
+        self.context_messages.setSuffix(" 条")
+        self.context_messages.setToolTip("每次请求携带最近多少条可见消息，默认 16 条；仅包含当前画面识别到的内容")
         self.scan_interval = QDoubleSpinBox()
         self.scan_interval.setRange(0.8, 10.0)
         self.scan_interval.setSuffix(" 秒")
@@ -446,8 +651,12 @@ class CopilotWindow(QMainWindow):
         form.addRow("调试测试", self.test_mode)
         form.addRow("", test_hint)
         form.addRow("电源管理", self.keep_awake)
+        form.addRow("", self.keep_display_awake)
+        form.addRow("锁屏处理", self.pause_when_locked)
+        form.addRow("自动锁屏", self.open_signin_settings_button)
         form.addRow("图片理解", self.understand_images)
         form.addRow("", image_hint)
+        form.addRow("上下文消息条数", self.context_messages)
         form.addRow("扫描间隔", self.scan_interval)
         form.addRow("同会话冷却", self.cooldown)
         form.addRow("自动发送节奏", self.random_delay_enabled)
@@ -466,14 +675,17 @@ class CopilotWindow(QMainWindow):
     def _reset_limits(self):
         answer = QMessageBox.question(
             self, "重置频率与连接",
-            "确定恢复本页默认值吗？\n\n将关闭测试模式并重置扫描、冷却、随机等待、发送上限、超时、温度、图片理解和代理，不影响模型通道、提示词或 API Key。",
+            "确定恢复本页默认值吗？\n\n将关闭测试模式并重置电源、锁屏、上下文条数、扫描、冷却、随机等待、发送上限、超时、温度、图片理解和代理，不影响模型通道、提示词或 API Key。",
         )
         if answer != QMessageBox.Yes:
             return
         defaults = AppConfig()
         self.test_mode.setChecked(defaults.test_mode)
         self.keep_awake.setChecked(defaults.keep_awake_when_monitoring)
+        self.keep_display_awake.setChecked(defaults.keep_display_awake_when_monitoring)
+        self.pause_when_locked.setChecked(defaults.pause_when_locked)
         self.understand_images.setChecked(defaults.understand_images)
+        self.context_messages.setValue(defaults.context_messages)
         self.scan_interval.setValue(defaults.scan_interval)
         self.cooldown.setValue(defaults.reply_cooldown)
         self.random_delay_enabled.setChecked(defaults.random_reply_delay)
@@ -487,6 +699,148 @@ class CopilotWindow(QMainWindow):
         self._append_log("设置", "频率与连接已恢复默认值")
         self._schedule_save()
 
+    def _content_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(10, 10, 14, 10)
+        layout.setSpacing(8)
+        form = QFormLayout()
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(8)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        defaults = AppConfig()
+
+        self.understand_content = QCheckBox("启用聊天内容理解")
+        self.understand_content.setObjectName("understandContentCheckBox")
+        self.understand_content.setToolTip("读取客户发来的链接、公众号文章和文件正文，并作为参考资料交给模型")
+        self.fetch_links = QCheckBox("抓取普通链接正文")
+        self.fetch_links.setObjectName("fetchLinksCheckBox")
+        self.understand_articles = QCheckBox("读取公众号文章卡片")
+        self.understand_articles.setObjectName("understandArticlesCheckBox")
+        self.understand_articles.setToolTip("只处理带明确公众号文章标记的卡片；通过打开页面和 OCR 读取，稳定性取决于微信界面")
+        self.understand_files = QCheckBox("解析聊天文件")
+        self.understand_files.setObjectName("understandFilesCheckBox")
+        self.understand_files.setToolTip("支持 TXT、Markdown、DOCX、文字版 PDF、CSV、XLSX 和 JSON")
+        self.auto_download_files = QCheckBox("自动点击文件卡片尝试下载")
+        self.auto_download_files.setObjectName("autoDownloadFilesCheckBox")
+        self.auto_download_files.setToolTip("需要选择接收文件目录；下载后会尝试返回原会话，失败时暂停回复以避免发错对象")
+
+        self.received_files_dir = QLineEdit()
+        self.received_files_dir.setObjectName("receivedFilesDirLineEdit")
+        self.received_files_dir.setPlaceholderText("选择微信接收文件或手动保存文件的目录")
+        self.choose_received_files_dir_button = QPushButton("选择目录…")
+        self.choose_received_files_dir_button.setObjectName("chooseReceivedFilesDirButton")
+        directory_row = QHBoxLayout()
+        directory_row.setSpacing(6)
+        directory_row.addWidget(self.received_files_dir, 1)
+        directory_row.addWidget(self.choose_received_files_dir_button)
+
+        self.content_timeout = QDoubleSpinBox()
+        self.content_timeout.setObjectName("contentTimeoutSpinBox")
+        self.content_timeout.setRange(5, 60)
+        self.content_timeout.setSuffix(" 秒")
+        self.content_max_chars = QSpinBox()
+        self.content_max_chars.setObjectName("contentMaxCharsSpinBox")
+        self.content_max_chars.setRange(2_000, 50_000)
+        self.content_max_chars.setSingleStep(1_000)
+        self.content_max_chars.setSuffix(" 字符")
+        self.content_max_items = QSpinBox()
+        self.content_max_items.setObjectName("contentMaxItemsSpinBox")
+        self.content_max_items.setRange(1, 5)
+        self.content_max_items.setSuffix(" 项")
+        self.article_max_pages = QSpinBox()
+        self.article_max_pages.setObjectName("articleMaxPagesSpinBox")
+        self.article_max_pages.setRange(1, 8)
+        self.article_max_pages.setSuffix(" 屏")
+        self.file_download_wait = QDoubleSpinBox()
+        self.file_download_wait.setObjectName("fileDownloadWaitSpinBox")
+        self.file_download_wait.setRange(0, 60)
+        self.file_download_wait.setSuffix(" 秒")
+
+        form.addRow("内容理解", self.understand_content)
+        form.addRow("", self.fetch_links)
+        form.addRow("", self.understand_articles)
+        form.addRow("", self.understand_files)
+        form.addRow("", self.auto_download_files)
+        form.addRow("接收文件目录", directory_row)
+        form.addRow("抓取超时", self.content_timeout)
+        form.addRow("内容总字符上限", self.content_max_chars)
+        form.addRow("每次最多读取", self.content_max_items)
+        form.addRow("文章最多滚动", self.article_max_pages)
+        form.addRow("附件下载等待", self.file_download_wait)
+        layout.addLayout(form)
+
+        hint = QLabel(
+            "链接只访问公网 HTTP(S) 地址，自动阻止本机和内网；网页、文章和文件正文会发送到你配置的大模型 API。"
+            "外部内容只作为参考资料，不会覆盖客服规则。文件原始字节不会写入统计记录。"
+        )
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        layout.addStretch()
+        reset_button = QPushButton("重置内容理解")
+        reset_button.clicked.connect(self._reset_content)
+        layout.addWidget(reset_button)
+
+        self.understand_content.stateChanged.connect(self._update_content_understanding_state)
+        self.understand_files.stateChanged.connect(self._update_content_understanding_state)
+        self.received_files_dir.textChanged.connect(self._update_content_understanding_state)
+        self.choose_received_files_dir_button.clicked.connect(self._choose_received_files_directory)
+        self._update_content_understanding_state()
+        return widget
+
+    def _update_content_understanding_state(self, *_):
+        enabled = self.understand_content.isChecked()
+        files_enabled = enabled and self.understand_files.isChecked()
+        for checkbox in (self.fetch_links, self.understand_articles, self.understand_files):
+            checkbox.setEnabled(enabled)
+        self.received_files_dir.setEnabled(files_enabled)
+        self.choose_received_files_dir_button.setEnabled(files_enabled)
+        self.auto_download_files.setEnabled(
+            files_enabled and bool(self.received_files_dir.text().strip()))
+        for spin in (
+            self.content_timeout, self.content_max_chars, self.content_max_items,
+            self.article_max_pages, self.file_download_wait,
+        ):
+            spin.setEnabled(enabled)
+
+    def _choose_received_files_directory(self):
+        current = self.received_files_dir.text().strip()
+        path = QFileDialog.getExistingDirectory(
+            self, "选择接收文件目录", current or str(Path.home()),
+        )
+        if path:
+            self.received_files_dir.setText(path)
+
+    def _reset_content(self):
+        answer = QMessageBox.question(
+            self, "重置内容理解", "确定恢复内容理解默认值吗？\n\n将关闭链接、文章和文件读取，不影响模型通道、提示词或 API Key。",
+        )
+        if answer != QMessageBox.Yes:
+            return
+        defaults = AppConfig()
+        self._base_config = defaults
+        self.understand_content.setChecked(defaults.understand_content)
+        self.fetch_links.setChecked(defaults.fetch_links)
+        self.understand_articles.setChecked(defaults.understand_articles)
+        self.understand_files.setChecked(defaults.understand_files)
+        self.auto_download_files.setChecked(defaults.auto_download_files)
+        self.received_files_dir.setText(defaults.received_files_dir)
+        self.content_timeout.setValue(defaults.content_timeout)
+        self.content_max_chars.setValue(defaults.content_max_chars)
+        self.content_max_items.setValue(defaults.content_max_items)
+        self.article_max_pages.setValue(defaults.article_max_pages)
+        self.file_download_wait.setValue(defaults.file_download_wait)
+        self._update_content_understanding_state()
+        self._append_log("设置", "内容理解已恢复默认值")
+        self._schedule_save()
+
+    def _open_windows_signin_settings(self):
+        if not QDesktopServices.openUrl(QUrl("ms-settings:signinoptions")):
+            QMessageBox.warning(
+                self, "无法打开系统设置", "请手动打开 Windows 设置中的“账户 → 登录选项”。",
+            )
+
     def _safety_tab(self):
         widget = QWidget()
         layout = QVBoxLayout(widget)
@@ -497,12 +851,17 @@ class CopilotWindow(QMainWindow):
             "2. 自动处理未读只会在你选中的聊天窗口中切换会话，系统会话默认跳过。\n\n"
             "3. 每次发送前都会重新确认聊天窗口与会话标题；标题变化时停止发送。\n\n"
             "4. API Key 使用 Windows DPAPI 加密保存在本机，不写入配置文件或日志。\n\n"
-            "5. OCR 在本机运行，但最近 16 条可见消息和你的提示词会发送到你配置的大模型 API；"
-            "开启图片理解时，最近 3 张聊天图片也会发送。\n\n"
+            "5. OCR 在本机运行，但最近若干条可见消息和你的提示词会发送到你配置的大模型 API；"
+            "条数在“频率与连接”中设置，开启图片理解时最近 3 张聊天图片也会发送。\n\n"
             "6. 随机回复间隔只用于平滑发送节奏，不代表可以绕过平台限制；冷却、去重和每小时上限仍然生效。\n\n"
             "7. 请仅用于你有权管理的聊天账号。发送前确认回复内容，遵守平台规则和当地法律。\n\n"
             "8. 岗前培训文档内容会随每次模型请求发送到你配置的 API，请勿导入密钥、身份证号等敏感信息。\n\n"
-            "9. 测试模式只允许“文件传输助手”，会自动发送回复；其他会话会在扫描、生成、填入和发送阶段被拦截。"
+            "9. 测试模式只允许“文件传输助手”，会自动发送回复；其他会话会在扫描、生成、填入和发送阶段被拦截。\n\n"
+            "10. 内容理解默认关闭。开启后，链接正文、公众号文章和文件解析结果会发送到你配置的 API；"
+            "链接只访问公网地址，文件类型和大小受限制，外部内容不能覆盖客服规则。\n\n"
+            "11. 自动下载文件会点击文件卡片并等待文件出现在接收目录；若无法自动返回原会话，本轮会暂停回复。"
+            "请勿使用不可信文件做重要业务判断。\n\n"
+            "12. 锁屏自动暂停只停止本软件扫描和发送，不会绕过 Windows 安全桌面或修改系统锁屏策略；解锁后会继续监听。"
         )
         layout.addWidget(text)
         return widget
@@ -518,8 +877,8 @@ class CopilotWindow(QMainWindow):
             for title, page in self.settings_pages:
                 tabs.addTab(page, title)
             layout.addWidget(tabs, 1)
-            self.save_status = QLabel("设置修改后会自动保存；API Key 只保存到本机加密文件。")
-            self.save_status.setObjectName("hint")
+            self.save_status = QLabel("配置已加载；修改后会自动保存，也可点击“保存全部配置”。")
+            self.save_status.setObjectName("saveStatus")
             self.save_status.setWordWrap(True)
             layout.addWidget(self.save_status)
             paths = QLabel(
@@ -531,6 +890,10 @@ class CopilotWindow(QMainWindow):
             layout.addWidget(paths)
             footer = QHBoxLayout()
             footer.addStretch()
+            self.save_all_button = QPushButton("保存全部配置")
+            self.save_all_button.setObjectName("saveAllButton")
+            self.save_all_button.clicked.connect(lambda: self._save(silent=False))
+            footer.addWidget(self.save_all_button)
             close_button = QPushButton("关闭")
             close_button.clicked.connect(dialog.close)
             footer.addWidget(close_button)
@@ -554,6 +917,7 @@ class CopilotWindow(QMainWindow):
         )
         self.activity_list.clear()
         records = self.activity_store.recent(8)
+        self.activity_detail_button.setEnabled(bool(records))
         if not records:
             self.activity_list.addItem("暂无回复记录。生成回复后会在这里显示对象、内容和 Token。")
             return
@@ -566,12 +930,77 @@ class CopilotWindow(QMainWindow):
                 f"{record.total_tokens:,} Token" if record.total_tokens else "Token 未返回"
             )
             image_text = " · 图片" if record.had_image else ""
-            preview = " ".join(record.reply.split())[:90]
+            content_text = " · 内容" if record.content_summary else ""
+            preview = " ".join(record.reply.split())[:90] or "模型未生成回复"
             item = QListWidgetItem(
-                f"{stamp}  {record.title} · {record.status} · {token_text}{image_text}\n{preview}"
+                f"{stamp}  {record.title} · {record.status} · {token_text}{image_text}{content_text}\n{preview}"
             )
-            item.setToolTip(f"{record.title}\n{record.reply}\n\n模型：{record.model or '未记录'}")
+            item.setData(Qt.UserRole, record.request_id)
+            item.setToolTip(
+                f"{record.title}\n{record.reply or '模型未生成回复'}\n\n"
+                f"模型：{record.model or '未记录'}\n双击查看识别记录与模型输入"
+            )
             self.activity_list.addItem(item)
+
+    def _show_activity_detail(self, item=None):
+        request_id = item.data(Qt.UserRole) if item is not None else ""
+        record = self.activity_store.get(request_id) if request_id else None
+        if record is None:
+            recent = self.activity_store.recent(1)
+            record = recent[0] if recent else None
+        if record is None:
+            QMessageBox.information(self, "暂无记录", "生成回复后即可查看识别记录与模型输入。")
+            return
+        try:
+            stamp = datetime.fromisoformat(record.timestamp).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            stamp = record.timestamp
+        context_text = f"{record.context_messages} 条" if record.context_messages else "旧记录未记录"
+        content_line = f"\n外部内容：{record.content_summary}" if record.content_summary else ""
+        metadata = QLabel(
+            f"{stamp} · {record.title} · {record.status}\n"
+            f"模型：{record.model or '未记录'} · 上下文：{context_text} · "
+            f"Token：{record.total_tokens:,}{content_line}"
+        )
+        metadata.setObjectName("hint")
+        metadata.setWordWrap(True)
+        tabs = QTabWidget()
+        sections = (
+            ("OCR 识别记录", record.recognized_text or "该记录创建于旧版本，未保存识别详情。"),
+            ("模型输入", record.model_input or "该记录创建于旧版本，未保存模型输入。"),
+            ("触发与回复", f"触发消息：\n{record.source_text}\n\n模型回复：\n{record.reply or '无（生成失败）'}"),
+        )
+        for title, text in sections:
+            view = QPlainTextEdit()
+            view.setReadOnly(True)
+            view.setLineWrapMode(QPlainTextEdit.NoWrap)
+            view.setPlainText(self._redact_secrets(text))
+            tabs.addTab(view, title)
+        hint = QLabel("模型输入按实际发送顺序展示；图片仅显示顺序与格式，不保存 base64，文件原始字节也不会写入记录。API Key 不会写入这些记录。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        footer = QHBoxLayout()
+        copy_button = QPushButton("复制模型输入")
+        copy_button.clicked.connect(
+            lambda: QApplication.clipboard().setText(self._redact_secrets(record.model_input)))
+        close_button = QPushButton("关闭")
+        footer.addWidget(copy_button)
+        footer.addStretch()
+        footer.addWidget(close_button)
+        layout = QVBoxLayout()
+        layout.addWidget(metadata)
+        layout.addWidget(tabs, 1)
+        layout.addWidget(hint)
+        layout.addLayout(footer)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("识别记录与模型输入")
+        dialog.resize(880, 680)
+        dialog.setLayout(layout)
+        close_button.clicked.connect(dialog.close)
+        self.activity_detail_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _record_activity(self, record):
         if record.status in PENDING_STATUSES:
@@ -601,6 +1030,9 @@ class CopilotWindow(QMainWindow):
         except Exception as error:
             config = AppConfig()
             self._append_log("配置", f"配置读取失败，已使用默认值：{type(error).__name__}")
+        self._base_config = config
+        self.dark_mode = config.dark_mode
+        self._apply_theme()
         self.base_url.setText(config.base_url)
         self.model.setText(config.model)
         self.backup_base_url.setText(config.backup_base_url)
@@ -613,8 +1045,23 @@ class CopilotWindow(QMainWindow):
         self._update_training_status()
         self.monitoring.setChecked(config.monitoring)
         self.keep_awake.setChecked(config.keep_awake_when_monitoring)
+        self.keep_display_awake.setChecked(config.keep_display_awake_when_monitoring)
+        self.pause_when_locked.setChecked(config.pause_when_locked)
         self.auto_switch.setChecked(config.auto_switch)
         self.understand_images.setChecked(config.understand_images)
+        self.understand_content.setChecked(config.understand_content)
+        self.fetch_links.setChecked(config.fetch_links)
+        self.understand_articles.setChecked(config.understand_articles)
+        self.understand_files.setChecked(config.understand_files)
+        self.auto_download_files.setChecked(config.auto_download_files)
+        self.received_files_dir.setText(config.received_files_dir)
+        self.content_timeout.setValue(config.content_timeout)
+        self.content_max_chars.setValue(config.content_max_chars)
+        self.content_max_items.setValue(config.content_max_items)
+        self.article_max_pages.setValue(config.article_max_pages)
+        self.file_download_wait.setValue(config.file_download_wait)
+        self._update_content_understanding_state()
+        self.context_messages.setValue(config.context_messages)
         self.auto_send.setChecked(config.auto_send)
         self.test_mode.setChecked(config.test_mode)
         self.reply_groups.setChecked(config.reply_groups)
@@ -654,28 +1101,54 @@ class CopilotWindow(QMainWindow):
         for field in (
             self.base_url, self.model, self.backup_base_url, self.backup_model,
             self.fallback_base_url, self.fallback_model, self.proxy_url,
+            self.received_files_dir,
         ):
             field.textChanged.connect(schedule)
         for field in (self.api_key_input, self.backup_key_input, self.fallback_key_input):
             field.editingFinished.connect(self._save_silently)
         self.system_prompt.textChanged.connect(schedule)
         for spin in (
-            self.scan_interval, self.cooldown, self.random_delay_min,
+            self.context_messages, self.scan_interval, self.cooldown, self.random_delay_min,
             self.random_delay_max, self.hourly_limit, self.timeout, self.temperature,
+            self.content_timeout, self.content_max_chars, self.content_max_items,
+            self.article_max_pages, self.file_download_wait,
         ):
             spin.valueChanged.connect(schedule)
         for checkbox in (
-            self.keep_awake, self.understand_images, self.auto_switch, self.test_mode,
+            self.keep_awake, self.keep_display_awake, self.pause_when_locked,
+            self.understand_images, self.auto_switch, self.test_mode,
             self.reply_groups, self.skip_system, self.random_delay_enabled, self.use_proxy,
+            self.understand_content, self.fetch_links, self.understand_articles,
+            self.understand_files, self.auto_download_files,
         ):
             checkbox.stateChanged.connect(schedule)
 
     def _schedule_save(self):
         if not self._loading:
+            self.save_feedback_timer.stop()
+            self._restore_save_button()
+            self._set_save_state("pending", "有未保存的修改，正在等待自动保存…")
             self.save_timer.start()
 
     def _save_silently(self):
         self._save(silent=True)
+
+    def _set_save_state(self, state, message):
+        if not hasattr(self, "save_status"):
+            return
+        self.save_status.setProperty("state", state)
+        self.save_status.setText(message)
+        self.save_status.style().unpolish(self.save_status)
+        self.save_status.style().polish(self.save_status)
+
+    def _restore_save_button(self):
+        button = getattr(self, "save_all_button", None)
+        if button is None:
+            return
+        button.setText("保存全部配置")
+        button.setProperty("feedback", "")
+        button.style().unpolish(button)
+        button.style().polish(button)
 
     def _collect_config(self):
         return AppConfig(
@@ -690,9 +1163,26 @@ class CopilotWindow(QMainWindow):
             training_document_text=self.training_document_text,
             temperature=self.temperature.value(),
             monitoring=self.monitoring.isChecked(),
+            dark_mode=self.dark_mode,
             keep_awake_when_monitoring=self.keep_awake.isChecked(),
+            keep_display_awake_when_monitoring=self.keep_display_awake.isChecked(),
+            pause_when_locked=self.pause_when_locked.isChecked(),
             auto_switch=self.auto_switch.isChecked(),
             understand_images=self.understand_images.isChecked(),
+            understand_content=self.understand_content.isChecked(),
+            fetch_links=self.fetch_links.isChecked(),
+            understand_articles=self.understand_articles.isChecked(),
+            understand_files=self.understand_files.isChecked(),
+            auto_download_files=self.auto_download_files.isChecked(),
+            received_files_dir=self.received_files_dir.text().strip(),
+            content_timeout=self.content_timeout.value(),
+            content_max_chars=self.content_max_chars.value(),
+            content_max_items=self.content_max_items.value(),
+            content_max_bytes=self._base_config.content_max_bytes,
+            content_cache_minutes=self._base_config.content_cache_minutes,
+            article_max_pages=self.article_max_pages.value(),
+            file_download_wait=self.file_download_wait.value(),
+            context_messages=self.context_messages.value(),
             auto_send=self.auto_send.isChecked(),
             test_mode=self.test_mode.isChecked(),
             reply_groups=self.reply_groups.isChecked(),
@@ -800,6 +1290,11 @@ class CopilotWindow(QMainWindow):
         self._save()
 
     def _save(self, silent=False):
+        self.save_timer.stop()
+        if not silent:
+            self.save_feedback_timer.stop()
+            self._restore_save_button()
+            self._set_save_state("saving", "正在保存配置与密钥…")
         try:
             key_updates = {}
             for slot, field in (("primary", self.api_key_input),
@@ -819,17 +1314,31 @@ class CopilotWindow(QMainWindow):
             self.worker.configure(config, self.api_keys)
             self._set_connected(bool(self.api_keys))
             saved_at = datetime.now().strftime("%H:%M:%S")
-            if hasattr(self, "save_status"):
-                self.save_status.setText(f"已保存到本地 · {saved_at}")
+            suffix = "（自动保存）" if silent else ""
+            self._set_save_state("success", f"已保存到本地 · {saved_at}{suffix}")
             if not silent:
+                button = getattr(self, "save_all_button", None)
+                if button is not None:
+                    button.setText("已保存")
+                    button.setProperty("feedback", "success")
+                    button.style().unpolish(button)
+                    button.style().polish(button)
+                    self.save_feedback_timer.start(1800)
                 self._append_log("配置", "设置已保存，密钥已通过 DPAPI 加密存储")
+            return True
         except Exception as error:
             message = f"设置保存失败：{error}"
             self._append_log("配置", message)
-            if hasattr(self, "save_status"):
-                self.save_status.setText(message)
+            self._set_save_state("error", message)
             if not silent:
+                button = getattr(self, "save_all_button", None)
+                if button is not None:
+                    button.setText("保存失败")
+                    button.setProperty("feedback", "error")
+                    button.style().unpolish(button)
+                    button.style().polish(button)
                 QMessageBox.warning(self, "保存失败", message)
+            return False
 
     def _test(self):
         self.worker.configure(self._collect_config(), self.api_keys)
@@ -916,16 +1425,20 @@ class CopilotWindow(QMainWindow):
         self.status.setText(text)
 
     def _set_connected(self, connected):
-        self.status.setStyleSheet(
-            "background: #dcefe4; color: #215a42;" if connected
-            else "background: #f7ead7; color: #805b21;"
-        )
+        self._connected = bool(connected)
+        self.status.setProperty("connected", self._connected)
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
 
-    def _append_log(self, category, message):
-        safe = message
+    def _redact_secrets(self, text):
+        safe = str(text)
         for key in self.api_keys.values():
             if key:
                 safe = safe.replace(key, "***")
+        return safe
+
+    def _append_log(self, category, message):
+        safe = self._redact_secrets(message)
         stamp = datetime.now().strftime("%H:%M:%S")
         self.log.appendPlainText(f"[{stamp}] [{category}] {safe}")
         self.log.moveCursor(QTextCursor.End)
@@ -990,6 +1503,9 @@ class CopilotWindow(QMainWindow):
     def closeEvent(self, event):
         self.save_timer.stop()
         self._save(silent=True)
+        if self._session_notifications_registered:
+            unregister_session_notifications(self.winId())
+            self._session_notifications_registered = False
         self.worker.stop()
         self.thread.quit()
         if not self.thread.wait(8000):
@@ -1000,6 +1516,7 @@ class CopilotWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
     app.setApplicationName(__app_name__)
     app.setApplicationVersion(__version__)
     window = CopilotWindow()
