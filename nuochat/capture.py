@@ -1,5 +1,7 @@
 import ctypes
+import hashlib
 import os
+import threading
 import time
 from contextlib import contextmanager
 from ctypes import wintypes
@@ -16,6 +18,30 @@ k32 = ctypes.windll.kernel32
 _PER_MONITOR_AWARE_V2 = wintypes.HANDLE(-4)
 u32.SetThreadDpiAwarenessContext.argtypes = [wintypes.HANDLE]
 u32.SetThreadDpiAwarenessContext.restype = wintypes.HANDLE
+u32.IsIconic.argtypes = [wintypes.HWND]
+u32.IsIconic.restype = wintypes.BOOL
+u32.IsWindowVisible.argtypes = [wintypes.HWND]
+u32.IsWindowVisible.restype = wintypes.BOOL
+u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+u32.GetWindowTextW.restype = ctypes.c_int
+u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+u32.GetWindowRect.restype = wintypes.BOOL
+k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+k32.OpenProcess.restype = wintypes.HANDLE
+k32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+]
+k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+k32.GetProcessTimes.argtypes = [
+    wintypes.HANDLE,
+    ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+    ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+]
+k32.GetProcessTimes.restype = wintypes.BOOL
+k32.CloseHandle.argtypes = [wintypes.HANDLE]
+k32.CloseHandle.restype = wintypes.BOOL
 
 
 @contextmanager
@@ -98,15 +124,140 @@ def resolve_instance(instance_id):
     raise RuntimeError("选中的聊天窗口已关闭或重启，请重新选择")
 
 
-def restore_without_activation(hwnd):
-    if not u32.IsIconic(hwnd):
-        return False
-    u32.ShowWindow(hwnd, 4)
-    u32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x13)
-    return True
+_FRAME_STATE_LOCK = threading.Lock()
+_FRAME_STATES = {}
+_WGC_LOCK = threading.Lock()
+_WGC_SESSIONS = {}
+_WGC_DISABLED = False
+
+
+class _GraphicsCaptureSession:
+    def __init__(self, hwnd):
+        from windows_capture import WindowsCapture
+
+        self.hwnd = hwnd
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self._closed = threading.Event()
+        self._frame = None
+        self._control = None
+        capture = WindowsCapture(
+            cursor_capture=False,
+            draw_border=False,
+            minimum_update_interval=50,
+            window_hwnd=hwnd,
+        )
+
+        @capture.event
+        def on_frame_arrived(frame, control):
+            bgr = np.ascontiguousarray(frame.frame_buffer[:, :, :3])
+            with self._lock:
+                self._frame = bgr
+            self._ready.set()
+
+        @capture.event
+        def on_closed():
+            self._closed.set()
+            self._ready.set()
+
+        self._control = capture.start_free_threaded()
+
+    @property
+    def finished(self):
+        return self._closed.is_set() or (
+            self._control is not None and self._control.is_finished()
+        )
+
+    def get(self, timeout):
+        if self.finished:
+            return None
+        if self._frame is None and not self._ready.wait(timeout):
+            return None
+        if self.finished:
+            return None
+        with self._lock:
+            return self._frame
+
+    def stop(self):
+        if self._control is not None:
+            self._control.stop()
+
+
+def _wgc_frame(hwnd, timeout=1.5):
+    global _WGC_DISABLED
+    with _WGC_LOCK:
+        if _WGC_DISABLED:
+            return None
+        session = _WGC_SESSIONS.get(hwnd)
+        if session is not None and session.finished:
+            session.stop()
+            _WGC_SESSIONS.pop(hwnd, None)
+            session = None
+        if session is None:
+            try:
+                session = _GraphicsCaptureSession(hwnd)
+            except Exception:
+                _WGC_DISABLED = True
+                return None
+            _WGC_SESSIONS[hwnd] = session
+    return session.get(timeout)
+
+
+def close_captures():
+    with _WGC_LOCK:
+        sessions = list(_WGC_SESSIONS.values())
+        _WGC_SESSIONS.clear()
+    for session in sessions:
+        session.stop()
+
+
+def _remember_frame_state(hwnd, frame_width, frame_height, window_width, window_height):
+    state = (
+        window_width / frame_width,
+        window_height / frame_height,
+        frame_width,
+        frame_height,
+    )
+    with _FRAME_STATE_LOCK:
+        _FRAME_STATES[hwnd] = state
+
+
+def frame_scale(hwnd):
+    with _FRAME_STATE_LOCK:
+        state = _FRAME_STATES.get(hwnd)
+    return state[:2] if state else (1.0, 1.0)
+
+
+def frame_size(hwnd):
+    with _FRAME_STATE_LOCK:
+        state = _FRAME_STATES.get(hwnd)
+    return state[2:] if state else (0, 0)
+
+
+def _rgb_frame(frame):
+    return np.ascontiguousarray(frame[:, :, :3][:, :, ::-1])
 
 
 def grab(hwnd):
+    if u32.IsIconic(hwnd):
+        return None, None
+    rect = wintypes.RECT()
+    if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None, None
+    width, height = rect.right - rect.left, rect.bottom - rect.top
+    if width < 200 or height < 200:
+        return None, None
+    frame = _wgc_frame(hwnd)
+    if frame is not None and frame.size:
+        _remember_frame_state(hwnd, frame.shape[1], frame.shape[0], width, height)
+        return _rgb_frame(frame), (rect.left, rect.top, width, height)
+    frame, screen_rect = _grab_print_window(hwnd)
+    if frame is not None:
+        _remember_frame_state(hwnd, frame.shape[1], frame.shape[0], width, height)
+    return frame, screen_rect
+
+
+def _grab_print_window(hwnd):
     rect = wintypes.RECT()
     if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
         return None, None
@@ -150,12 +301,16 @@ def locate_chat_area(frame):
     sample = frame[::8, width // 2::8].reshape(-1, 3)
     colors, counts = np.unique(sample, axis=0, return_counts=True)
     background = tuple(int(value) for value in colors[counts.argmax()])
-    mask = np.abs(frame.astype(np.int16) - np.asarray(background)).sum(axis=2) <= 8
+    distance = np.abs(frame.astype(np.int16) - np.asarray(background)).sum(axis=2)
+    mask = distance <= 8
     header_top, header_bottom = max(20, height // 10), min(height // 5, height - 20)
     columns = np.maximum(
         mask[header_top:header_bottom].mean(axis=0),
         mask[height // 4:height * 3 // 4].mean(axis=0),
     )
+    # 大图片或长消息可能占据聊天区中段，单纯按局部背景占比会把左边界推到内容右侧。
+    # 整列颜色的下四分位数仍能识别真正的聊天面板，同时排除颜色不同的会话列表和图标栏。
+    columns = np.maximum(columns, (np.quantile(distance, 0.25, axis=0) <= 8))
     column_match = columns > 0.30
     edges = np.diff(np.r_[False, column_match, False].astype(np.int8))
     starts = np.flatnonzero(edges == 1)
@@ -167,6 +322,10 @@ def locate_chat_area(frame):
             if start >= minimum_left and end - start >= 4]
     if not runs:
         return None
+    supported = [run for run in runs
+                 if mask[:, run[1]:run[2]].mean() >= 0.25]
+    if supported:
+        runs = supported
     merged = []
     maximum_gap = max(12, int(width * 0.12))
     for length, start, end in runs:
@@ -211,45 +370,96 @@ def _red_mask(region):
             & (red - green > 80) & (red - blue > 80)).astype(np.uint8)
 
 
+def _unread_component_centers(mask, minimum_side, maximum_side, minimum_area,
+                              minimum_fill, minimum_aspect, maximum_aspect):
+    count, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    centers = []
+    for index in range(1, count):
+        left, top, box_width, box_height, area = stats[index]
+        if not (minimum_area <= area <= maximum_side * maximum_side * 4
+                and minimum_side <= box_width <= maximum_side
+                and minimum_side <= box_height <= maximum_side):
+            continue
+        fill = area / float(box_width * box_height)
+        aspect = box_width / float(box_height)
+        if (fill >= minimum_fill
+                and minimum_aspect <= aspect <= maximum_aspect):
+            centers.append(int(top + box_height // 2))
+    return centers
+
+
 def find_unread_rows(frame, x0, band=170):
     if frame is None or x0 <= 4:
         return []
     height, width = frame.shape[:2]
+    if height <= 0 or width <= 0:
+        return []
     x0 = int(x0)
-    mask = np.zeros((height, width), dtype=np.uint8)
-    ranges = (
-        (max(0, x0 - band), min(width, x0 - 4)),
-        (max(0, int(x0 * 0.20)), min(width, int(x0 * 0.43))),
-    )
-    for start, end in ranges:
-        if end > start:
-            mask[:, start:end] = _red_mask(frame[:, start:end])
-    count, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    scan_band = max(band, int(x0 * 0.32))
+    start = max(0, x0 - scan_band)
+    end = min(width, x0 - 4)
     minimum_side = max(4, int(x0 * 0.012))
-    maximum_side = max(minimum_side + 1, int(x0 * 0.09))
+    maximum_side = min(
+        max(minimum_side + 1, int(x0 * 0.09)), max(1, height // 6),
+    )
     minimum_area = max(4, int((x0 * 0.018) ** 2 * 0.30))
     centers = []
-    for index in range(1, count):
-        left, top, box_width, box_height, area = stats[index]
-        if (minimum_area <= area <= maximum_side * maximum_side * 4
-                and minimum_side <= box_width <= maximum_side
-                and minimum_side <= box_height <= min(maximum_side, height // 6)
-                and box_width * 2 >= box_height and box_height * 2 >= box_width):
-            centers.append(int(top + box_height // 2))
+    if end > start:
+        centers.extend(_unread_component_centers(
+            _red_mask(frame[:, start:end]),
+            minimum_side, maximum_side, minimum_area,
+            minimum_fill=0.42, minimum_aspect=0.55, maximum_aspect=2.2,
+        ))
+
+    # 免打扰群聊的灰色未读点也在会话行最右侧；头像里的灰/红细节不算未读。
+    if end > start:
+        rgb = frame[:, start:end].astype(np.int16)
+        spread = rgb.max(axis=2) - rgb.min(axis=2)
+        brightness = rgb.mean(axis=2)
+        gray_mask = ((spread <= 35) & (brightness >= 80)
+                     & (brightness <= 210)).astype(np.uint8)
+        gray_minimum = max(5, int(x0 * 0.012))
+        gray_maximum = max(gray_minimum + 1, int(x0 * 0.030))
+        gray_area = max(4, int(gray_minimum * gray_minimum * 0.25))
+        centers.extend(_unread_component_centers(
+            gray_mask, gray_minimum, gray_maximum, gray_area,
+            minimum_fill=0.65, minimum_aspect=0.85, maximum_aspect=1.18,
+        ))
+
     centers.sort()
     unique = []
+    deduplicate = max(6, int(x0 * 0.015))
     for center in centers:
-        if not unique or center - unique[-1] > 6:
+        if not unique or center - unique[-1] > deduplicate:
             unique.append(center)
     return unique
 
 
 def wait_for_frame(hwnd, attempts=3, delay=0.12):
-    if restore_without_activation(hwnd):
-        time.sleep(delay)
+    if u32.IsIconic(hwnd):
+        return None, None
     for _ in range(attempts):
         frame, rect = grab(hwnd)
         if frame is not None:
             return frame, rect
+        time.sleep(delay)
+    return None, None
+
+
+def wait_for_changed_frame(hwnd, previous_frame, attempts=15, delay=0.10):
+    """Wait for a post-click frame instead of returning the WGC cached frame."""
+    if u32.IsIconic(hwnd) or previous_frame is None:
+        return wait_for_frame(hwnd, attempts=attempts, delay=delay)
+    previous_digest = hashlib.sha1(
+        memoryview(np.ascontiguousarray(previous_frame)).cast("B")
+    ).digest()
+    for _ in range(attempts):
+        frame, rect = grab(hwnd)
+        if frame is not None:
+            digest = hashlib.sha1(
+                memoryview(np.ascontiguousarray(frame)).cast("B")
+            ).digest()
+            if digest != previous_digest:
+                return frame, rect
         time.sleep(delay)
     return None, None

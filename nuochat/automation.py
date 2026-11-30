@@ -1,13 +1,16 @@
 import ctypes
+import struct
 import time
 from ctypes import wintypes
+from pathlib import Path
 
 import cv2
 import numpy as np
 
-from .capture import grab, resolve_instance, restore_without_activation
+from .capture import frame_scale, frame_size, grab, resolve_instance
 
 u32 = ctypes.windll.user32
+k32 = ctypes.windll.kernel32
 
 u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 u32.PostMessageW.restype = wintypes.BOOL
@@ -15,6 +18,74 @@ u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wint
 u32.SendMessageW.restype = wintypes.LPARAM
 u32.SetThreadDpiAwarenessContext.restype = wintypes.HANDLE
 u32.SetThreadDpiAwarenessContext.argtypes = [wintypes.HANDLE]
+u32.IsIconic.argtypes = [wintypes.HWND]
+u32.IsIconic.restype = wintypes.BOOL
+u32.OpenClipboard.argtypes = [wintypes.HWND]
+u32.OpenClipboard.restype = wintypes.BOOL
+u32.EmptyClipboard.argtypes = []
+u32.EmptyClipboard.restype = wintypes.BOOL
+u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+u32.SetClipboardData.restype = wintypes.HANDLE
+u32.CloseClipboard.argtypes = []
+u32.CloseClipboard.restype = wintypes.BOOL
+k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+k32.GlobalAlloc.restype = wintypes.HANDLE
+k32.GlobalLock.argtypes = [wintypes.HANDLE]
+k32.GlobalLock.restype = wintypes.LPVOID
+k32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+k32.GlobalUnlock.restype = wintypes.BOOL
+k32.GlobalFree.argtypes = [wintypes.HANDLE]
+k32.GlobalFree.restype = wintypes.HANDLE
+u32.GetForegroundWindow.argtypes = []
+u32.GetForegroundWindow.restype = wintypes.HWND
+u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+u32.SetForegroundWindow.restype = wintypes.BOOL
+u32.BringWindowToTop.argtypes = [wintypes.HWND]
+u32.BringWindowToTop.restype = wintypes.BOOL
+u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+k32.GetCurrentThreadId.argtypes = []
+k32.GetCurrentThreadId.restype = wintypes.DWORD
+u32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+u32.AttachThreadInput.restype = wintypes.BOOL
+
+_CF_HDROP = 15
+_GMEM_MOVEABLE = 0x0002
+_WM_PASTE = 0x0302
+_KEYEVENTF_KEYUP = 0x0002
+_INPUT_KEYBOARD = 1
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG), ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("value", _INPUTUNION)]
+
+
+u32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+u32.SendInput.restype = wintypes.UINT
 
 _PER_MONITOR_AWARE_V2 = wintypes.HANDLE(-4)
 
@@ -28,8 +99,9 @@ def click_row(instance_id, y):
     previous = u32.SetThreadDpiAwarenessContext(_PER_MONITOR_AWARE_V2)
     try:
         instance = resolve_instance(instance_id)
+        _, scale_y = frame_scale(instance.hwnd)
         point = wintypes.POINT(instance.left + int(instance.width * 0.18),
-                               instance.top + int(y))
+                               instance.top + int(round(y * scale_y)))
         if not u32.ScreenToClient(instance.hwnd, ctypes.byref(point)):
             raise RuntimeError("无法定位聊天窗口会话行")
         packed = (int(point.y) << 16) | (int(point.x) & 0xFFFF)
@@ -41,7 +113,11 @@ def click_row(instance_id, y):
 
 
 def _frame_point(instance, x, y):
-    point = wintypes.POINT(instance.left + int(x), instance.top + int(y))
+    scale_x, scale_y = frame_scale(instance.hwnd)
+    point = wintypes.POINT(
+        instance.left + int(round(x * scale_x)),
+        instance.top + int(round(y * scale_y)),
+    )
     if not u32.ScreenToClient(instance.hwnd, ctypes.byref(point)):
         raise RuntimeError("无法定位聊天窗口内容位置")
     return point.x, point.y
@@ -78,22 +154,22 @@ def press_escape(instance_id):
     _window_key(instance.hwnd, 0x1B, key_up=True)
 
 
-def press_back(instance_id):
-    instance = resolve_instance(instance_id)
-    _window_key(instance.hwnd, 0x12)
-    _window_key(instance.hwnd, 0x25)
-    _window_key(instance.hwnd, 0x25, key_up=True)
-    _window_key(instance.hwnd, 0x12, key_up=True)
-
-
 def _input_position(instance, area):
-    height = instance.height
+    width, height = frame_size(instance.hwnd)
+    if width <= 0 or height <= 0:
+        width, height = instance.width, instance.height
     if 0 < area.y_in <= height and area.y_in < height - 20:
-        return instance.width // 2, area.y_in + min(42, max(24, (height - area.y_in) // 2))
-    return int(instance.width * 0.67), max(40, height - 76)
+        return width // 2, area.y_in + min(42, max(24, (height - area.y_in) // 2))
+    return int(width * 0.67), max(40, height - 76)
+
+
+def _scaled_client_point(instance, x, y):
+    scale_x, scale_y = frame_scale(instance.hwnd)
+    return int(round(x * scale_x)), int(round(y * scale_y))
 
 
 def _click_client(instance, x, y):
+    x, y = _scaled_client_point(instance, x, y)
     packed = (int(y) << 16) | (int(x) & 0xFFFF)
     for message, flags in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
         _post_message(instance.hwnd, message, flags, packed)
@@ -101,6 +177,7 @@ def _click_client(instance, x, y):
 
 
 def _click_client_sync(instance, x, y):
+    x, y = _scaled_client_point(instance, x, y)
     packed = (int(y) << 16) | (int(x) & 0xFFFF)
     for message, flags in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
         u32.SendMessageW(instance.hwnd, message, flags, packed)
@@ -135,9 +212,8 @@ def _type_text(hwnd, text):
 
 def fill_reply(instance_id, area, text, at_target=None):
     instance = resolve_instance(instance_id)
-    if restore_without_activation(instance.hwnd):
-        time.sleep(0.2)
-        instance = resolve_instance(instance_id)
+    if u32.IsIconic(instance.hwnd):
+        raise RuntimeError("微信窗口已最小化，请恢复窗口后再填入；程序不会自动弹出窗口")
     relative_x, relative_y = _input_position(instance, area)
     _click_client(instance, relative_x, relative_y)
     time.sleep(0.1)
@@ -174,12 +250,125 @@ def _send_button_position(frame, area):
 
 def send_filled_reply(instance_id, area):
     instance = resolve_instance(instance_id)
-    if restore_without_activation(instance.hwnd):
-        time.sleep(0.2)
-        instance = resolve_instance(instance_id)
+    if u32.IsIconic(instance.hwnd):
+        raise RuntimeError("微信窗口已最小化，请恢复窗口后再发送；程序不会自动弹出窗口")
     time.sleep(0.2)
     frame, _ = grab(instance.hwnd)
     if frame is None:
         raise RuntimeError("发送前画面抓取失败，请手动确认后发送")
     x, y = _send_button_position(frame, area)
     _click_client_sync(instance, x, y)
+
+
+def _dropfiles_payload(path: Path) -> bytes:
+    encoded = str(path.resolve()).encode("utf-16-le")
+    header = struct.pack("<IiiII", 20, 0, 0, 0, 1)
+    return header + encoded + b"\x00\x00\x00\x00"
+
+
+def _set_file_clipboard(path: Path) -> None:
+    payload = _dropfiles_payload(path)
+    opened = False
+    handle = None
+    locked = False
+    try:
+        for _ in range(8):
+            if u32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.05)
+        if not opened:
+            raise RuntimeError("系统剪贴板正被占用，请稍后重试")
+        if not u32.EmptyClipboard():
+            raise RuntimeError("无法更新系统剪贴板")
+        handle = k32.GlobalAlloc(_GMEM_MOVEABLE, len(payload))
+        if not handle:
+            raise RuntimeError("无法分配文件剪贴板数据")
+        pointer = k32.GlobalLock(handle)
+        if not pointer:
+            raise RuntimeError("无法写入文件剪贴板数据")
+        locked = True
+        ctypes.memmove(pointer, payload, len(payload))
+        k32.GlobalUnlock(handle)
+        locked = False
+        if not u32.SetClipboardData(_CF_HDROP, handle):
+            raise RuntimeError("微信无法读取文件剪贴板数据")
+        handle = None
+    finally:
+        if locked and handle:
+            k32.GlobalUnlock(handle)
+        if handle:
+            k32.GlobalFree(handle)
+        if opened:
+            u32.CloseClipboard()
+
+
+def _activate_window(hwnd) -> None:
+    target_thread = u32.GetWindowThreadProcessId(hwnd, None)
+    current_thread = k32.GetCurrentThreadId()
+    attached = False
+    if target_thread and target_thread != current_thread:
+        attached = bool(u32.AttachThreadInput(current_thread, target_thread, True))
+    try:
+        u32.BringWindowToTop(hwnd)
+        if not u32.SetForegroundWindow(hwnd):
+            raise RuntimeError("无法临时切换到微信窗口，请在设置中允许附件发送切换焦点后重试")
+        time.sleep(0.15)
+    finally:
+        if attached:
+            u32.AttachThreadInput(current_thread, target_thread, False)
+
+
+def _restore_foreground(hwnd) -> None:
+    if not hwnd:
+        return
+    _activate_window(hwnd)
+
+
+def _send_ctrl_v() -> None:
+    def event(vk, flags):
+        item = _INPUT()
+        item.type = _INPUT_KEYBOARD
+        item.value.ki.wVk = vk
+        item.value.ki.dwFlags = flags
+        return item
+
+    events = (_INPUT * 4)(
+        event(0x11, 0), event(0x56, 0),
+        event(0x56, _KEYEVENTF_KEYUP), event(0x11, _KEYEVENTF_KEYUP),
+    )
+    sent = u32.SendInput(4, events, ctypes.sizeof(_INPUT))
+    if sent != 4:
+        raise RuntimeError("系统未接受附件粘贴快捷键")
+
+
+def send_file(instance_id, area, path, allow_foreground=False):
+    source = Path(path)
+    if not source.is_file():
+        raise RuntimeError("附件文件不存在或已被清理")
+    instance = resolve_instance(instance_id)
+    if u32.IsIconic(instance.hwnd):
+        raise RuntimeError("微信窗口已最小化，请恢复窗口后再发送附件；程序不会自动弹出窗口")
+    foreground = u32.GetForegroundWindow()
+    already_foreground = foreground == instance.hwnd
+    previous_foreground = foreground if allow_foreground else None
+    if allow_foreground and not already_foreground:
+        _activate_window(instance.hwnd)
+    try:
+        _set_file_clipboard(source)
+        relative_x, relative_y = _input_position(instance, area)
+        _click_client(instance, relative_x, relative_y)
+        time.sleep(0.15)
+        if allow_foreground or already_foreground:
+            _send_ctrl_v()
+        else:
+            _post_message(instance.hwnd, _WM_PASTE, 0, 0)
+        time.sleep(0.5)
+        send_filled_reply(instance_id, area)
+    finally:
+        if allow_foreground and previous_foreground \
+                and previous_foreground != instance.hwnd:
+            try:
+                _restore_foreground(previous_foreground)
+            except Exception:
+                pass

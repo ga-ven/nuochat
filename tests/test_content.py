@@ -26,6 +26,34 @@ class ContentDetectionTests(unittest.TestCase):
             "https://example.com/a?x=1", "http://example.org/b",
         ])
 
+    def test_urls_stop_before_ocr_concatenated_chinese_text(self):
+        self.assertEqual(
+            extract_urls("https://example.com/请读取这个链接"),
+            ["https://example.com/"],
+        )
+        self.assertEqual(
+            extract_urls("https://example.com/course?x=1请回复收到"),
+            ["https://example.com/course?x=1"],
+        )
+
+    def test_wechat_single_letter_size_units_are_recognized(self):
+        hint = extract_file_hint("卢华星-简历(1).PDF PDF 364.7K")
+        self.assertEqual(hint.name, "卢华星-简历(1).PDF")
+        self.assertEqual(hint.size_bytes, int(364.7 * 1024))
+        self.assertEqual(hint.size_tolerance_bytes, 102)
+        self.assertTrue(is_file_card("卢华星-简历(1).PDF PDF 364.7K"))
+        self.assertEqual(extract_file_hint("说明.md 2M").size_bytes, 2 * 1024 ** 2)
+        self.assertEqual(extract_file_hint("说明.md 1.25G").size_bytes,
+                         int(1.25 * 1024 ** 3))
+
+    def test_code_file_cards_are_recognized_without_treating_prose_as_card(self):
+        for filename in ("demo.py", "app.js", "main.ts", "config.env.example"):
+            with self.subTest(filename=filename):
+                text = f"[文件] {filename} 7 B"
+                self.assertEqual(extract_file_hint(text).name, filename)
+                self.assertTrue(is_file_card(text))
+                self.assertFalse(is_file_card(f"请把 {filename} 发给我"))
+
     def test_file_card_and_article_markers_are_conservative(self):
         text = "[文件] 课程说明.pdf 1.5 MB"
         hint = extract_file_hint(text)

@@ -13,9 +13,11 @@ stats.json
 stats.json.*
 .env
 secret.bin
+.nuochat.lock
 *.log
 *.nuochat-template.json
 received-files/
+generated-files/
 e2e-test-files/
 Thumbs.db
 Desktop.ini

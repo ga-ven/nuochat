@@ -21,19 +21,35 @@ if ([string]::IsNullOrWhiteSpace($exeStem) -or [string]::IsNullOrWhiteSpace($ver
 }
 
 $distDir = Join-Path $PSScriptRoot "dist"
-if (Test-Path $distDir) {
-    Remove-Item $distDir -Recurse -Force
+$stagingDir = Join-Path $PSScriptRoot "dist-v$version"
+$workDir = Join-Path $PSScriptRoot "build-v$version"
+foreach ($dir in @($stagingDir, $workDir)) {
+    if (Test-Path $dir) {
+        Remove-Item $dir -Recurse -Force
+    }
 }
 
-& $python -m PyInstaller --noconfirm --clean NuoChat.spec
+# 先构建到版本化临时目录；运行中的旧版可能锁定 dist 目录本身，
+# 但不能阻止新 EXE 构建，也不需要在构建前强杀用户进程。
+& $python -m PyInstaller --noconfirm --clean --distpath $stagingDir --workpath $workDir NuoChat.spec
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller build failed"
 }
 
-$exe = Join-Path $distDir "$exeStem.exe"
-if (-not (Test-Path $exe)) {
-    throw "Build output not found: $exe"
+$stagedExe = Join-Path $stagingDir "$exeStem.exe"
+if (-not (Test-Path $stagedExe)) {
+    throw "Build output not found: $stagedExe"
 }
+
+New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+$exe = Join-Path $distDir "$exeStem.exe"
+Move-Item $stagedExe $exe -Force
+$staleOutputs = @(Get-ChildItem $distDir -File | Where-Object { $_.FullName -ne $exe })
+foreach ($stale in $staleOutputs) {
+    Remove-Item $stale.FullName -Force
+}
+Remove-Item $stagingDir -Recurse -Force
+Remove-Item $workDir -Recurse -Force
 
 $outputs = @(Get-ChildItem $distDir -File)
 if ($outputs.Count -ne 1 -or $outputs[0].FullName -ne $exe) {

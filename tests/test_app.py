@@ -8,17 +8,20 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Qt, QUrl
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTabWidget, QWidget,
+    QApplication, QCheckBox, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+    QScrollArea, QSpinBox, QTabWidget, QWidget,
 )
 
 from nuochat import __app_name__, __exe_name__, __version__
 from nuochat.app import CopilotWindow
-from nuochat.config import AppConfig
+from nuochat.config import AppConfig, DEFAULT_CHAT_PROMPT
+from nuochat.delivery import OutboundArtifact
 from nuochat.power import WTS_SESSION_LOCK
 from nuochat.stats import ActivityRecord, ActivityStore
+from nuochat.worker import ReplyDraft
 
 
 class BrandingTests(unittest.TestCase):
@@ -26,6 +29,38 @@ class BrandingTests(unittest.TestCase):
         self.assertEqual(__app_name__, "NuoChat糯聊")
         self.assertEqual(__exe_name__, f"{__app_name__}-v{__version__}-windows-x64")
         self.assertTrue(__version__)
+
+    def test_main_refuses_second_instance_without_creating_window(self):
+        from nuochat.app import main
+
+        with patch("nuochat.app.QApplication"), \
+                patch("nuochat.app.InstanceLock") as lock_type, \
+                patch("nuochat.app.QMessageBox.warning") as warning, \
+                patch("nuochat.app.CopilotWindow") as window_type:
+            lock_type.return_value.try_acquire.return_value = False
+            with self.assertRaises(SystemExit) as caught:
+                main()
+            self.assertEqual(caught.exception.code, 0)
+            window_type.assert_not_called()
+            warning.assert_called_once()
+            lock_type.return_value.release.assert_not_called()
+
+    def test_main_refuses_legacy_instances_without_creating_window(self):
+        from nuochat.app import main
+
+        with patch("nuochat.app.QApplication"), \
+                patch("nuochat.app.InstanceLock") as lock_type, \
+                patch("nuochat.app.other_nuochat_window_pids", return_value=[1234]), \
+                patch("nuochat.app.QMessageBox.warning") as warning, \
+                patch("nuochat.app.CopilotWindow") as window_type:
+            lock_type.return_value.try_acquire.return_value = True
+            with self.assertRaises(SystemExit) as caught:
+                main()
+            self.assertEqual(caught.exception.code, 0)
+            window_type.assert_not_called()
+            warning.assert_called_once()
+            self.assertIn("旧版本", warning.call_args.args[2])
+            lock_type.return_value.release.assert_called()
 
 
 class SettingsDialogHarness(QMainWindow):
@@ -72,29 +107,62 @@ class SaveHarness(QMainWindow):
         self._append_log = Mock()
 
 
-class ActivityDetailHarness(QMainWindow):
-    _show_activity_detail = CopilotWindow._show_activity_detail
+class WorkflowDialogHarness(QMainWindow):
+    _open_workflow = CopilotWindow._open_workflow
+    _refresh_workflow = CopilotWindow._refresh_workflow
+    _workflow_selected = CopilotWindow._workflow_selected
+    _workflow_escape = CopilotWindow._workflow_escape
+    _workflow_empty_html = CopilotWindow._workflow_empty_html
+    _workflow_send_text = CopilotWindow._workflow_send_text
+    _workflow_html = CopilotWindow._workflow_html
+    _copy_workflow_input = CopilotWindow._copy_workflow_input
     _redact_secrets = CopilotWindow._redact_secrets
 
     def __init__(self, store):
         super().__init__()
         self.activity_store = store
         self.api_keys = {"primary": "secret-value"}
+        self.dark_mode = False
+        self.workflow_dialog = None
 
 
 class LimitsTabHarness(QMainWindow):
     _limits_tab = CopilotWindow._limits_tab
+    _build_file_delivery_enabled = CopilotWindow._build_file_delivery_enabled
+    _update_file_delivery_controls_state = CopilotWindow._update_file_delivery_controls_state
     _open_windows_signin_settings = CopilotWindow._open_windows_signin_settings
     nativeEvent = CopilotWindow.nativeEvent
 
     def __init__(self):
         super().__init__()
         self._loading = True
+        self.file_delivery_enabled = self._build_file_delivery_enabled()
         self.setCentralWidget(self._limits_tab())
         self.worker = Mock()
 
     def _reset_limits(self):
         pass
+
+
+class DraftReviewHarness(QMainWindow):
+    _add_draft = CopilotWindow._add_draft
+    _selected_draft = CopilotWindow._selected_draft
+    _show_draft = CopilotWindow._show_draft
+    _open_selected_file = CopilotWindow._open_selected_file
+    _send = CopilotWindow._send
+
+    def __init__(self):
+        super().__init__()
+        self.drafts = {}
+        self.worker = Mock()
+        self.file_allow_foreground = QCheckBox()
+        self.draft_list = QListWidget(self)
+        self.draft_list.currentRowChanged.connect(self._show_draft)
+        self.draft_preview = QPlainTextEdit(self)
+        self.open_file_button = QPushButton(self)
+        self.fill_button = QPushButton(self)
+        self.send_button = QPushButton(self)
+        self.discard_button = QPushButton(self)
 
 
 class ContentTabHarness(QMainWindow):
@@ -109,6 +177,22 @@ class ContentTabHarness(QMainWindow):
         self._append_log = Mock()
         self._schedule_save = Mock()
         self.setCentralWidget(self._content_tab())
+
+
+class PromptTabHarness(QMainWindow):
+    _prompt_tab = CopilotWindow._prompt_tab
+    _load_prompt_template = CopilotWindow._load_prompt_template
+
+    def __init__(self):
+        super().__init__()
+        self.training_document_name = ""
+        self.training_document_text = ""
+        self._append_log = Mock()
+        self._import_prompt_template = Mock()
+        self._export_prompt_template = Mock()
+        self._import_training_document = Mock()
+        self._remove_training_document = Mock()
+        self.setCentralWidget(self._prompt_tab())
 
 
 class SettingsDialogTests(unittest.TestCase):
@@ -142,6 +226,18 @@ class SettingsDialogTests(unittest.TestCase):
     def test_content_understanding_tab_is_available(self):
         tabs = self.window.settings_dialog.findChild(QTabWidget)
         self.assertIn("内容理解", [tabs.tabText(index) for index in range(tabs.count())])
+
+    def test_settings_pages_scroll_without_expanding_dialog(self):
+        dialog = self.window.settings_dialog
+        self.assertEqual((dialog.width(), dialog.height()), (780, 620))
+        self.assertLess(dialog.minimumSizeHint().height(), dialog.height())
+        tabs = dialog.findChild(QTabWidget)
+        for index, (_, page) in enumerate(self.window.settings_pages):
+            scroll = tabs.widget(index)
+            self.assertIsInstance(scroll, QScrollArea)
+            self.assertTrue(scroll.widgetResizable())
+            self.assertIs(scroll.widget(), page)
+            self.assertEqual(scroll.frameShape(), QFrame.NoFrame)
 
     def test_save_all_button_saves_all_settings(self):
         save_button = self.window.settings_dialog.findChild(QPushButton, "saveAllButton")
@@ -219,47 +315,141 @@ class ContentTabTests(unittest.TestCase):
     def test_collect_config_preserves_hidden_content_limits(self):
         loaded = replace(
             AppConfig(), content_max_bytes=8 * 1024 * 1024,
-            content_cache_minutes=45,
+            content_cache_minutes=45, file_delivery_enabled=False,
+            auto_send_files=True, file_allow_foreground=True,
+            file_code_lines=120, file_reply_chars=4500,
+            file_max_bytes=3 * 1024 * 1024, file_max_items=4,
+            file_retention_hours=48,
         )
         with patch("nuochat.app.CopilotWorker"), patch("nuochat.app.QThread"), \
                 patch("nuochat.app.ActivityStore"), patch("nuochat.app.SecretStore") as secrets, \
                 patch("nuochat.app.load_config", return_value=loaded), \
+                patch("nuochat.app.save_config"), \
                 patch("nuochat.app.register_session_notifications", return_value=True), \
                 patch.object(CopilotWindow, "_refresh_overview"):
             secrets.return_value.load_all.return_value = {}
             window = CopilotWindow()
-        try:
-            window.understand_content.setChecked(True)
-            window.fetch_links.setChecked(False)
-            window.understand_articles.setChecked(False)
-            window.understand_files.setChecked(True)
-            window.received_files_dir.setText("D:/received")
-            window.auto_download_files.setChecked(True)
-            window.content_timeout.setValue(25)
-            window.content_max_chars.setValue(9000)
-            window.content_max_items.setValue(4)
-            window.article_max_pages.setValue(5)
-            window.file_download_wait.setValue(12)
-            config = window._collect_config()
-            self.assertTrue(config.understand_content)
-            self.assertFalse(config.fetch_links)
-            self.assertFalse(config.understand_articles)
-            self.assertTrue(config.understand_files)
-            self.assertTrue(config.auto_download_files)
-            self.assertEqual(config.received_files_dir, "D:/received")
-            self.assertEqual(config.content_timeout, 25.0)
-            self.assertEqual(config.content_max_chars, 9000)
-            self.assertEqual(config.content_max_items, 4)
-            self.assertEqual(config.article_max_pages, 5)
-            self.assertEqual(config.file_download_wait, 12.0)
-            self.assertEqual(config.content_max_bytes, 8 * 1024 * 1024)
-            self.assertEqual(config.content_cache_minutes, 45)
-        finally:
-            window.save_timer.stop()
-            window.save_feedback_timer.stop()
-            window.close()
-            window.deleteLater()
-            self.app.processEvents()
+            try:
+                window.understand_content.setChecked(True)
+                window.fetch_links.setChecked(False)
+                window.understand_articles.setChecked(False)
+                window.understand_files.setChecked(True)
+                window.received_files_dir.setText("D:/received")
+                window.auto_download_files.setChecked(True)
+                window.content_timeout.setValue(25)
+                window.content_max_chars.setValue(9000)
+                window.content_max_items.setValue(4)
+                window.article_max_pages.setValue(5)
+                window.file_download_wait.setValue(12)
+                window.file_delivery_enabled.setChecked(True)
+                window.auto_send_files.setChecked(False)
+                window.file_allow_foreground.setChecked(False)
+                window.file_code_lines.setValue(150)
+                window.file_reply_chars.setValue(6000)
+                window.file_max_bytes_mb.setValue(2.5)
+                window.file_max_items.setValue(2)
+                window.file_retention_hours.setValue(72)
+                config = window._collect_config()
+                self.assertTrue(config.understand_content)
+                self.assertFalse(config.fetch_links)
+                self.assertFalse(config.understand_articles)
+                self.assertTrue(config.understand_files)
+                self.assertTrue(config.auto_download_files)
+                self.assertEqual(config.received_files_dir, "D:/received")
+                self.assertEqual(config.content_timeout, 25.0)
+                self.assertEqual(config.content_max_chars, 9000)
+                self.assertEqual(config.content_max_items, 4)
+                self.assertEqual(config.article_max_pages, 5)
+                self.assertEqual(config.file_download_wait, 12.0)
+                self.assertEqual(config.content_max_bytes, 8 * 1024 * 1024)
+                self.assertEqual(config.content_cache_minutes, 45)
+                self.assertTrue(config.file_delivery_enabled)
+                self.assertFalse(config.auto_send_files)
+                self.assertFalse(config.file_allow_foreground)
+                self.assertEqual(config.file_code_lines, 150)
+                self.assertEqual(config.file_reply_chars, 6000)
+                self.assertEqual(config.file_max_bytes, round(2.5 * 1024 * 1024))
+                self.assertEqual(config.file_max_items, 2)
+                self.assertEqual(config.file_retention_hours, 72)
+            finally:
+                window.save_timer.stop()
+                window.save_feedback_timer.stop()
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+
+class PromptTabTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.window = PromptTabHarness()
+
+    def tearDown(self):
+        self.window.close()
+        self.window.deleteLater()
+        self.app.processEvents()
+
+    def test_default_template_loads_simple_chat_prompt(self):
+        self.assertEqual(self.window.prompt_template.itemText(0), "默认模板")
+        self.assertEqual(self.window.prompt_template.itemData(0), DEFAULT_CHAT_PROMPT)
+        self.window.system_prompt.setPlainText("其他提示词")
+        self.window.load_template_button.click()
+        self.assertEqual(self.window.system_prompt.toPlainText(), DEFAULT_CHAT_PROMPT)
+
+
+class RunPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_file_delivery_switch_is_in_front_run_policy(self):
+        with patch("nuochat.app.CopilotWorker"), patch("nuochat.app.QThread"), \
+                patch("nuochat.app.ActivityStore"), patch("nuochat.app.SecretStore") as secrets, \
+                patch("nuochat.app.load_config", return_value=AppConfig()), \
+                patch("nuochat.app.save_config"), \
+                patch("nuochat.app.register_session_notifications", return_value=True), \
+                patch.object(CopilotWindow, "_refresh_overview"):
+            secrets.return_value.load_all.return_value = {}
+            window = CopilotWindow()
+            try:
+                run_boxes = [
+                    box for box in window.findChildren(QGroupBox)
+                    if box.title() == "运行策略"
+                ]
+                self.assertEqual(len(run_boxes), 1)
+                run_box = run_boxes[0]
+                enabled = run_box.findChild(QCheckBox, "fileDeliveryEnabledCheckBox")
+                self.assertIs(enabled, window.file_delivery_enabled)
+                self.assertEqual(enabled.text(), "长代码自动生成附件")
+                self.assertTrue(enabled.isChecked())
+                run_layout = run_box.layout()
+                self.assertGreaterEqual(run_layout.indexOf(enabled), 0)
+                self.assertLess(
+                    run_layout.indexOf(enabled), run_layout.indexOf(window.auto_send),
+                )
+
+                limits_page = dict(window.settings_pages)["频率与连接"]
+                self.assertIsNone(limits_page.findChild(
+                    QCheckBox, "fileDeliveryEnabledCheckBox",
+                ))
+
+                enabled.setChecked(False)
+                self.assertFalse(window._collect_config().file_delivery_enabled)
+                self.assertFalse(window.auto_send_files.isEnabled())
+                self.assertFalse(window.file_code_lines.isEnabled())
+                enabled.setChecked(True)
+                self.assertTrue(window._collect_config().file_delivery_enabled)
+                self.assertTrue(window.auto_send_files.isEnabled())
+                self.assertTrue(window.file_code_lines.isEnabled())
+            finally:
+                window.save_timer.stop()
+                window.save_feedback_timer.stop()
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
 
 
 class SaveFeedbackTests(unittest.TestCase):
@@ -307,12 +497,37 @@ class SaveFeedbackTests(unittest.TestCase):
         self.assertEqual(self.window.save_status.property("state"), "error")
 
 
-class ActivityDetailTests(unittest.TestCase):
+class WorkflowDialogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_detail_dialog_shows_recognized_and_model_input_without_secrets(self):
+    def test_workflow_entry_sits_beside_settings_and_not_inside_settings(self):
+        with patch("nuochat.app.CopilotWorker"), patch("nuochat.app.QThread"), \
+                patch("nuochat.app.ActivityStore"), patch("nuochat.app.SecretStore") as secrets, \
+                patch("nuochat.app.save_config"), \
+                patch("nuochat.app.register_session_notifications", return_value=True), \
+                patch.object(CopilotWindow, "_refresh_overview"):
+            secrets.return_value.load_all.return_value = {}
+            window = CopilotWindow()
+            try:
+                self.assertIsNotNone(window.workflow_button)
+                root_layout = window.workflow_button.parentWidget().layout()
+                header = root_layout.itemAt(0).layout()
+                index = header.indexOf(window.workflow_button)
+                settings_index = header.indexOf(window.settings_button)
+                self.assertGreaterEqual(index, 0)
+                self.assertLess(index, settings_index)
+                titles = [title for title, _ in window.settings_pages]
+                self.assertNotIn("端到端工作流", titles)
+            finally:
+                window.save_timer.stop()
+                window.save_feedback_timer.stop()
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+    def test_workflow_dialog_shows_full_chain_without_secrets(self):
         with tempfile.TemporaryDirectory() as directory:
             store = ActivityStore(Path(directory) / "stats.json")
             store.add(ActivityRecord(
@@ -326,23 +541,124 @@ class ActivityDetailTests(unittest.TestCase):
                 had_image=False,
                 model="test-model",
                 context_messages=2,
+                visible_messages=6,
+                context_limit=16,
                 recognized_text="[客户/用户] secret-value\n客户问题",
                 model_input="[01] system\n客服规则\n\n[02] user\n客户问题",
+                content_summary="[链接] 课程 · 120 字符",
+                channel_trace="主用：成功（test-model）",
             ))
-            window = ActivityDetailHarness(store)
-            window._show_activity_detail()
-            dialog = window.activity_detail_dialog
-            tabs = dialog.findChild(QTabWidget)
-            views = [tabs.widget(index) for index in range(tabs.count())]
-            self.assertEqual(len(views), 3)
-            self.assertIn("客户问题", views[0].toPlainText())
-            self.assertNotIn("secret-value", views[0].toPlainText())
-            self.assertIn("[02] user", views[1].toPlainText())
-            self.assertIn("建议回复", views[2].toPlainText())
+            window = WorkflowDialogHarness(store)
+            window._open_workflow()
+            dialog = window.workflow_dialog
+            document = window.workflow_view.document()
+            text = document.toPlainText()
+            self.assertIn("聊天采集", text)
+            self.assertIn("本地 OCR", text)
+            self.assertIn("上下文选择", text)
+            self.assertIn("外部内容过滤", text)
+            self.assertIn("实际模型输入", text)
+            self.assertIn("模型通道尝试", text)
+            self.assertIn("模型回复", text)
+            self.assertIn("发送与结果", text)
+            self.assertIn("客户问题", text)
+            self.assertIn("建议回复", text)
+            self.assertNotIn("secret-value", text)
+            self.assertEqual(window.workflow_list.count(), 1)
             dialog.close()
             window.close()
             window.deleteLater()
             self.app.processEvents()
+
+    def test_old_record_is_marked_as_missing_instead_of_fabricated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ActivityStore(Path(directory) / "stats.json")
+            store.add(ActivityRecord(
+                request_id="old",
+                timestamp="2026-01-01T00:00:00+00:00",
+                title="旧客户",
+                reply="",
+                source_text="",
+                status="生成失败",
+                auto_send=False,
+                had_image=False,
+            ))
+            window = WorkflowDialogHarness(store)
+            window._open_workflow()
+            text = window.workflow_view.document().toPlainText()
+            self.assertIn("旧记录未保存", text)
+            self.assertIn("生成失败", text)
+            window.workflow_dialog.close()
+            window.close()
+            window.deleteLater()
+            self.app.processEvents()
+
+
+class DraftReviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.window = DraftReviewHarness()
+        self.artifact = OutboundArtifact(
+            Path("D:/tmp/demo.py"), "demo.py", 7, "0" * 64, "python",
+        )
+        self.draft = ReplyDraft(
+            "request-1", "wechat:1:2", "客户甲", "说明。", "客户问题",
+            artifacts=(self.artifact,), next_step=1,
+        )
+
+    def tearDown(self):
+        self.window.close()
+        self.window.deleteLater()
+        self.app.processEvents()
+
+    def test_attachment_draft_shows_summary_progress_and_open_action(self):
+        self.window._add_draft(self.draft)
+        self.assertIn("· 附件", self.window.draft_list.currentItem().text())
+        preview = self.window.draft_preview.toPlainText()
+        self.assertIn("demo.py（7 B）", preview)
+        self.assertIn("发送进度：已完成 1/2 个步骤", preview)
+        self.assertTrue(self.window.open_file_button.isEnabled())
+        self.assertFalse(self.window.fill_button.isEnabled())
+        self.assertEqual(self.window.send_button.text(), "确认发送")
+
+    def test_uncertain_attachment_requires_confirmation_before_retry(self):
+        self.window._add_draft(replace(self.draft, uncertain_step=1))
+        self.assertIn("附件可能已经发送", self.window.draft_preview.toPlainText())
+        self.assertEqual(self.window.send_button.text(), "核对后重试")
+        with patch("nuochat.app.QMessageBox.question", return_value=QMessageBox.No) as question:
+            self.window._send()
+        self.assertIn("核对后重试", question.call_args.args[1])
+        self.window.worker.retry_draft.assert_not_called()
+        self.window.worker.send_draft.assert_not_called()
+
+        with patch("nuochat.app.QMessageBox.question", return_value=QMessageBox.Yes):
+            self.window._send()
+        self.window.worker.retry_draft.assert_called_once_with("request-1")
+        self.window.worker.send_draft.assert_not_called()
+
+    def test_normal_send_confirmation_lists_attachment_and_focus_warning(self):
+        self.window.file_allow_foreground.setChecked(True)
+        self.window._add_draft(self.draft)
+        with patch("nuochat.app.QMessageBox.question", return_value=QMessageBox.Yes) as question:
+            self.window._send()
+        detail = question.call_args.args[2]
+        self.assertIn("1 个附件", detail)
+        self.assertIn("demo.py（7 B）", detail)
+        self.assertIn("临时切换焦点", detail)
+        self.window.worker.send_draft.assert_called_once_with("request-1")
+        self.window.worker.retry_draft.assert_not_called()
+
+    def test_open_selected_file_uses_local_artifact_path(self):
+        self.window._add_draft(self.draft)
+        with patch("nuochat.app.QDesktopServices.openUrl", return_value=True) as open_url:
+            self.window._open_selected_file()
+        url = open_url.call_args.args[0]
+        self.assertIsInstance(url, QUrl)
+        self.assertTrue(url.isLocalFile())
+        self.assertEqual(Path(url.toLocalFile()), self.artifact.path)
 
 
 class LimitsTabTests(unittest.TestCase):
@@ -365,6 +681,32 @@ class LimitsTabTests(unittest.TestCase):
         self.assertEqual(context.maximum(), 100)
         context.setValue(32)
         self.assertEqual(context.value(), 32)
+
+    def test_file_delivery_controls_have_safe_opt_ins_and_ranges(self):
+        enabled = self.window.file_delivery_enabled
+        auto_send = self.window.findChild(QCheckBox, "autoSendFilesCheckBox")
+        foreground = self.window.findChild(QCheckBox, "fileAllowForegroundCheckBox")
+        lines = self.window.findChild(QSpinBox, "fileCodeLinesSpinBox")
+        chars = self.window.findChild(QSpinBox, "fileReplyCharsSpinBox")
+        items = self.window.findChild(QSpinBox, "fileMaxItemsSpinBox")
+        retention = self.window.findChild(QSpinBox, "fileRetentionHoursSpinBox")
+        self.assertIsNotNone(enabled)
+        self.assertTrue(enabled.isChecked())
+        self.assertFalse(auto_send.isChecked())
+        self.assertFalse(foreground.isChecked())
+        self.assertEqual((lines.minimum(), lines.maximum()), (10, 500))
+        self.assertEqual((chars.minimum(), chars.maximum()), (500, 20_000))
+        self.assertEqual((items.minimum(), items.maximum()), (1, 5))
+        self.assertEqual((retention.minimum(), retention.maximum()), (1, 720))
+
+        for control in (auto_send, foreground, lines, chars, items, retention):
+            self.assertTrue(control.isEnabled())
+        enabled.setChecked(False)
+        for control in (auto_send, foreground, lines, chars, items, retention):
+            self.assertFalse(control.isEnabled())
+        enabled.setChecked(True)
+        for control in (auto_send, foreground, lines, chars, items, retention):
+            self.assertTrue(control.isEnabled())
 
     def test_display_awake_depends_on_sleep_inhibition(self):
         keep_awake = self.window.findChild(QCheckBox, "keepAwakeCheckBox")

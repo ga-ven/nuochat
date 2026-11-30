@@ -18,21 +18,33 @@ import httpx
 import httpcore
 
 from . import __version__
+from .delivery import ALLOWED_EXTENSIONS
 from .training import SUPPORTED_CONTENT_EXTENSIONS, load_document
 
 
 _MAX_FILE_SCAN_ENTRIES = 30_000
 FILE_DOWNLOAD_STABLE_SECONDS = 1.0
 
-_URL_PATTERN = re.compile(r"https?://[^\s<>\"'，。；！？、（）【】《》]+", re.IGNORECASE)
+_URL_PATTERN = re.compile(
+    r"https?://[^\s<>\"'，。；！？、（）【】《》\u3400-\u4dbf\u4e00-\u9fff]+",
+    re.IGNORECASE,
+)
+_FILE_EXTENSIONS = ALLOWED_EXTENSIONS | {
+    ".doc", ".docx", ".pdf", ".zip", ".rar", ".7z", ".exe", ".msi",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp3", ".mp4",
+}
+_FILE_EXTENSION_PATTERN = "|".join(
+    re.escape(extension.lstrip("."))
+    for extension in sorted(_FILE_EXTENSIONS, key=len, reverse=True)
+)
 _FILE_PATTERN = re.compile(
-    r"(?<![\w/\\])([^\s/\\:：*?\"<>|，。；！？、（）【】《》]+?\."
-    r"(?:txt|md|docx?|pdf|csv|xlsx?|json|zip|rar|7z|exe|msi|png|jpe?g|gif|webp|mp3|mp4))"
-    r"(?=$|\s|[，。；！？、）】》])",
+    r"(?<![\w/\\])([^\s/\\:：*?\"<>|，。；！？、（）【】《》]*?\."
+    + "(?:" + _FILE_EXTENSION_PATTERN + ")"
+    + r")(?=$|\s|[，。；！？、）】》])",
     re.IGNORECASE,
 )
 _SIZE_PATTERN = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(KB|MB|GB|B|字节)(?=$|\s|[，。；！？、）】》])",
+    r"(\d+(?:\.\d+)?)\s*(KB|K|MB|M|GB|G|B|字节)(?=$|\s|[，。；！？、）】》])",
     re.IGNORECASE,
 )
 _ARTICLE_MARKERS = ("公众号文章", "来自公众号", "阅读全文", "点击查看全文")
@@ -80,11 +92,11 @@ def _size_in_bytes(value, unit):
     normalized = unit.upper()
     if normalized in {"B", "字节"}:
         return int(number)
-    if normalized == "KB":
+    if normalized in {"K", "KB"}:
         return int(number * 1024)
-    if normalized == "MB":
-        return int(number * 1024 * 1024)
-    return int(number * 1024 * 1024 * 1024)
+    if normalized in {"M", "MB"}:
+        return int(number * 1024 ** 2)
+    return int(number * 1024 ** 3)
 
 
 def _size_tolerance(value, unit):
@@ -93,7 +105,11 @@ def _size_tolerance(value, unit):
         return 0
     decimals = len(value.partition(".")[2])
     step = 10 ** (-decimals)
-    multiplier = {"KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3}[normalized]
+    multiplier = {
+        "K": 1024, "KB": 1024,
+        "M": 1024 ** 2, "MB": 1024 ** 2,
+        "G": 1024 ** 3, "GB": 1024 ** 3,
+    }[normalized]
     return max(1, int(step * multiplier))
 
 

@@ -1,4 +1,7 @@
+import struct
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -16,14 +19,15 @@ class AutomationTests(unittest.TestCase):
         for name in (
             "GetForegroundWindow", "SetForegroundWindow", "BringWindowToTop",
             "AttachThreadInput", "SendInput", "keybd_event", "OpenClipboard",
+            "ShowWindow", "SetWindowPos",
         ):
             getattr(user32, name).assert_not_called()
 
     def test_fill_uses_window_messages_without_activating_wechat(self):
         with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
-                patch("nuochat.automation.restore_without_activation", return_value=False), \
                 patch("nuochat.automation.u32") as user32, \
                 patch("nuochat.automation.time.sleep"):
+            user32.IsIconic.return_value = False
             user32.PostMessageW.return_value = 1
             user32.MapVirtualKeyW.return_value = 28
             automation.fill_reply("wechat:100:200", self.area, "中😀")
@@ -39,15 +43,29 @@ class AutomationTests(unittest.TestCase):
             [0x100, 0x100, 0x101, 0x101],
         )
 
+    def test_click_message_scales_wgc_pixels_to_client_coordinates(self):
+        with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
+                patch("nuochat.automation.frame_scale", return_value=(0.5, 0.5)), \
+                patch("nuochat.automation.u32") as user32, \
+                patch("nuochat.automation.time.sleep"):
+            user32.ScreenToClient.return_value = 1
+            user32.PostMessageW.return_value = 1
+
+            automation.click_message("wechat:100:200", 400, 200)
+
+        self.assert_no_foreground_input(user32)
+        self.assertEqual(user32.PostMessageW.call_args_list[-1].args[3],
+                         (100 << 16) | 200)
+
     def test_send_clicks_detected_background_send_button(self):
         frame = np.zeros((700, 1000, 3), dtype=np.uint8)
         frame[618:645, 942:970] = (25, 185, 116)
         area = ChatArea(300, 150, 980, 522, (30, 30, 30), 60)
         with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
-                patch("nuochat.automation.restore_without_activation", return_value=False), \
                 patch("nuochat.automation.grab", return_value=(frame, None)), \
                 patch("nuochat.automation.u32") as user32, \
                 patch("nuochat.automation.time.sleep"):
+            user32.IsIconic.return_value = False
             automation.send_filled_reply("wechat:100:200", area)
 
         self.assert_no_foreground_input(user32)
@@ -61,40 +79,211 @@ class AutomationTests(unittest.TestCase):
     def test_send_stops_when_button_is_not_available(self):
         frame = np.zeros((700, 1000, 3), dtype=np.uint8)
         with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
-                patch("nuochat.automation.restore_without_activation", return_value=False), \
                 patch("nuochat.automation.grab", return_value=(frame, None)), \
                 patch("nuochat.automation.u32") as user32, \
                 patch("nuochat.automation.time.sleep"):
+            user32.IsIconic.return_value = False
             with self.assertRaisesRegex(RuntimeError, "发送按钮"):
                 automation.send_filled_reply("wechat:100:200", self.area)
         user32.SendMessageW.assert_not_called()
 
     def test_background_click_failure_stops_fill(self):
         with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
-                patch("nuochat.automation.restore_without_activation", return_value=False), \
                 patch("nuochat.automation.u32") as user32, \
                 patch("nuochat.automation.time.sleep"):
+            user32.IsIconic.return_value = False
             user32.PostMessageW.return_value = 0
             with self.assertRaisesRegex(RuntimeError, "拒绝"):
                 automation.fill_reply("wechat:100:200", self.area, "测试")
         user32.SendMessageW.assert_not_called()
 
-    def test_minimized_window_is_restored_without_activation(self):
-        restored = WeChatInstance(0x1234, 100, 200, 1100, 750)
-        with patch("nuochat.automation.resolve_instance",
-                   side_effect=[self.instance, restored]) as resolve, \
-                patch("nuochat.automation.restore_without_activation", return_value=True) as restore, \
+    def test_minimized_window_is_not_restored_for_fill(self):
+        with patch("nuochat.automation.resolve_instance", return_value=self.instance) as resolve, \
                 patch("nuochat.automation.u32") as user32, \
                 patch("nuochat.automation._click_client") as click, \
-                patch("nuochat.automation._press_ctrl_end"), \
-                patch("nuochat.automation._type_text"), \
                 patch("nuochat.automation.time.sleep"):
-            automation.fill_reply("wechat:100:200", self.area, "测试")
+            user32.IsIconic.return_value = True
+            with self.assertRaisesRegex(RuntimeError, "最小化"):
+                automation.fill_reply("wechat:100:200", self.area, "测试")
 
-        restore.assert_called_once_with(self.instance.hwnd)
-        self.assertEqual(resolve.call_count, 2)
-        click.assert_called_once_with(restored, 550, 642)
+        resolve.assert_called_once_with("wechat:100:200")
+        click.assert_not_called()
+        user32.PostMessageW.assert_not_called()
+        user32.SendMessageW.assert_not_called()
         self.assert_no_foreground_input(user32)
+
+    def test_minimized_window_is_not_restored_for_send(self):
+        with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
+                patch("nuochat.automation.grab") as grab, \
+                patch("nuochat.automation.u32") as user32, \
+                patch("nuochat.automation.time.sleep"):
+            user32.IsIconic.return_value = True
+            with self.assertRaisesRegex(RuntimeError, "最小化"):
+                automation.send_filled_reply("wechat:100:200", self.area)
+
+        grab.assert_not_called()
+        user32.SendMessageW.assert_not_called()
+        self.assert_no_foreground_input(user32)
+
+    def test_dropfiles_payload_uses_wide_paths_and_double_terminator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "附件.py"
+            payload = automation._dropfiles_payload(path)
+        header = struct.unpack("<IiiII", payload[:20])
+        self.assertEqual(header, (20, 0, 0, 0, 1))
+        text = payload[20:-4].decode("utf-16-le")
+        self.assertTrue(text.endswith("附件.py"))
+        self.assertTrue(payload.endswith(b"\x00\x00\x00\x00"))
+
+    def test_background_file_send_uses_clipboard_without_activation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.py"
+            path.write_text("print(1)\n", encoding="utf-8")
+            with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
+                    patch("nuochat.automation.u32") as user32, \
+                    patch("nuochat.automation.k32") as kernel32, \
+                    patch("nuochat.automation.ctypes.memmove") as memmove, \
+                    patch("nuochat.automation._click_client") as click, \
+                    patch("nuochat.automation.send_filled_reply") as send, \
+                    patch("nuochat.automation.time.sleep"):
+                user32.IsIconic.return_value = False
+                user32.GetForegroundWindow.return_value = 99
+                user32.OpenClipboard.return_value = True
+                user32.EmptyClipboard.return_value = True
+                user32.SetClipboardData.return_value = 123
+                user32.PostMessageW.return_value = 1
+                kernel32.GlobalAlloc.return_value = 123
+                kernel32.GlobalLock.return_value = 456
+                kernel32.GlobalUnlock.return_value = True
+
+                automation.send_file("wechat:100:200", self.area, path)
+
+            user32.OpenClipboard.assert_called_once_with(None)
+            kernel32.GlobalAlloc.assert_called_once()
+            self.assertEqual(user32.SetClipboardData.call_args.args[0], automation._CF_HDROP)
+            self.assertEqual(user32.SetClipboardData.call_args.args[1], 123)
+            memmove.assert_called_once()
+            user32.PostMessageW.assert_called_once_with(
+                self.instance.hwnd, automation._WM_PASTE, 0, 0,
+            )
+            click.assert_called_once()
+            send.assert_called_once_with("wechat:100:200", self.area)
+            user32.CloseClipboard.assert_called_once()
+            user32.GetForegroundWindow.assert_called_once()
+            user32.SetForegroundWindow.assert_not_called()
+            user32.SendInput.assert_not_called()
+            user32.GlobalAlloc.assert_not_called()
+
+    def test_file_send_uses_ctrl_v_without_activation_when_wechat_is_foreground(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.py"
+            path.write_text("print(1)\n", encoding="utf-8")
+            with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
+                    patch("nuochat.automation.u32") as user32, \
+                    patch("nuochat.automation._activate_window") as activate, \
+                    patch("nuochat.automation._restore_foreground") as restore, \
+                    patch("nuochat.automation._set_file_clipboard"), \
+                    patch("nuochat.automation._click_client"), \
+                    patch("nuochat.automation._send_ctrl_v") as paste, \
+                    patch("nuochat.automation.send_filled_reply") as send, \
+                    patch("nuochat.automation.time.sleep"):
+                user32.IsIconic.return_value = False
+                user32.GetForegroundWindow.return_value = self.instance.hwnd
+
+                automation.send_file("wechat:100:200", self.area, path)
+
+            paste.assert_called_once()
+            send.assert_called_once_with("wechat:100:200", self.area)
+            user32.PostMessageW.assert_not_called()
+            activate.assert_not_called()
+            restore.assert_not_called()
+            user32.SetForegroundWindow.assert_not_called()
+            user32.BringWindowToTop.assert_not_called()
+
+    def test_clipboard_ownership_failure_frees_memory_and_closes_clipboard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.py"
+            path.write_text("print(1)\n", encoding="utf-8")
+            with patch("nuochat.automation.u32") as user32, \
+                    patch("nuochat.automation.k32") as kernel32, \
+                    patch("nuochat.automation.ctypes.memmove"), \
+                    patch("nuochat.automation.time.sleep"):
+                user32.OpenClipboard.return_value = True
+                user32.EmptyClipboard.return_value = True
+                user32.SetClipboardData.return_value = None
+                kernel32.GlobalAlloc.return_value = 123
+                kernel32.GlobalLock.return_value = 456
+                kernel32.GlobalUnlock.return_value = True
+
+                with self.assertRaisesRegex(RuntimeError, "剪贴板"):
+                    automation._set_file_clipboard(path)
+
+            kernel32.GlobalFree.assert_called_once_with(123)
+            user32.CloseClipboard.assert_called_once()
+
+    def test_foreground_file_send_restores_previous_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.py"
+            path.write_text("print(1)\n", encoding="utf-8")
+            with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
+                    patch("nuochat.automation.u32") as user32, \
+                    patch("nuochat.automation._activate_window") as activate, \
+                    patch("nuochat.automation._restore_foreground") as restore, \
+                    patch("nuochat.automation._set_file_clipboard"), \
+                    patch("nuochat.automation._click_client"), \
+                    patch("nuochat.automation._send_ctrl_v") as paste, \
+                    patch("nuochat.automation.send_filled_reply"), \
+                    patch("nuochat.automation.time.sleep"):
+                user32.IsIconic.return_value = False
+                user32.GetForegroundWindow.return_value = 99
+
+                automation.send_file(
+                    "wechat:100:200", self.area, path, allow_foreground=True,
+                )
+
+            activate.assert_called_once_with(self.instance.hwnd)
+            paste.assert_called_once()
+            restore.assert_called_once_with(99)
+            user32.PostMessageW.assert_not_called()
+
+    def test_foreground_file_send_restores_window_after_paste_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.py"
+            path.write_text("print(1)\n", encoding="utf-8")
+            with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
+                    patch("nuochat.automation.u32") as user32, \
+                    patch("nuochat.automation._activate_window"), \
+                    patch("nuochat.automation._restore_foreground") as restore, \
+                    patch("nuochat.automation._set_file_clipboard"), \
+                    patch("nuochat.automation._click_client"), \
+                    patch("nuochat.automation._send_ctrl_v", side_effect=RuntimeError("paste")), \
+                    patch("nuochat.automation.send_filled_reply") as send, \
+                    patch("nuochat.automation.time.sleep"):
+                user32.IsIconic.return_value = False
+                user32.GetForegroundWindow.return_value = 99
+
+                with self.assertRaisesRegex(RuntimeError, "paste"):
+                    automation.send_file(
+                        "wechat:100:200", self.area, path, allow_foreground=True,
+                    )
+
+            restore.assert_called_once_with(99)
+            send.assert_not_called()
+
+    def test_missing_or_minimized_file_send_does_not_touch_clipboard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.py"
+            path.write_text("print(1)\n", encoding="utf-8")
+            with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
+                    patch("nuochat.automation.u32") as user32, \
+                    patch("nuochat.automation._set_file_clipboard") as clipboard:
+                user32.IsIconic.return_value = True
+                with self.assertRaisesRegex(RuntimeError, "最小化"):
+                    automation.send_file(
+                        "wechat:100:200", self.area, path, allow_foreground=True,
+                    )
+                user32.GetForegroundWindow.assert_not_called()
+                clipboard.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -8,8 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from nuochat.config import (
-    PROMPT_TEMPLATE_SUFFIX, PROMPT_TEMPLATES, AppConfig, app_root,
-    default_config_path, load_config, load_prompt_template, save_config,
+    DEFAULT_CHAT_PROMPT, PROMPT_TEMPLATE_SUFFIX, PROMPT_TEMPLATES, AppConfig,
+    app_root, default_config_path, load_config, load_prompt_template, save_config,
     save_prompt_template,
 )
 from nuochat.secrets import SecretStore
@@ -98,6 +98,54 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(AppConfig.from_dict({"context_messages": 500}).context_messages, 100)
         self.assertEqual(AppConfig.from_dict({"context_messages": 32}).context_messages, 32)
 
+    def test_file_delivery_defaults_round_trip_and_clamps(self):
+        defaults = AppConfig()
+        self.assertTrue(defaults.file_delivery_enabled)
+        self.assertFalse(defaults.auto_send_files)
+        self.assertFalse(defaults.file_allow_foreground)
+        self.assertEqual(defaults.file_code_lines, 80)
+        self.assertEqual(defaults.file_reply_chars, 3000)
+        self.assertEqual(defaults.file_max_bytes, 1024 * 1024)
+        self.assertEqual(defaults.file_max_items, 3)
+        self.assertEqual(defaults.file_retention_hours, 24)
+
+        lower = AppConfig.from_dict({
+            "file_code_lines": 1, "file_reply_chars": 1,
+            "file_max_bytes": 1, "file_max_items": 0,
+            "file_retention_hours": 0,
+        })
+        self.assertEqual(lower.file_code_lines, 10)
+        self.assertEqual(lower.file_reply_chars, 500)
+        self.assertEqual(lower.file_max_bytes, 64 * 1024)
+        self.assertEqual(lower.file_max_items, 1)
+        self.assertEqual(lower.file_retention_hours, 1)
+        upper = AppConfig.from_dict({
+            "file_code_lines": 999, "file_reply_chars": 99999,
+            "file_max_bytes": 999 * 1024 * 1024, "file_max_items": 99,
+            "file_retention_hours": 9999,
+        })
+        self.assertEqual(upper.file_code_lines, 500)
+        self.assertEqual(upper.file_reply_chars, 20_000)
+        self.assertEqual(upper.file_max_bytes, 10 * 1024 * 1024)
+        self.assertEqual(upper.file_max_items, 5)
+        self.assertEqual(upper.file_retention_hours, 720)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            config = replace(
+                defaults, file_delivery_enabled=False, auto_send_files=True,
+                file_allow_foreground=True, file_code_lines=120,
+                file_reply_chars=4500, file_max_bytes=2 * 1024 * 1024,
+                file_max_items=4, file_retention_hours=48,
+            )
+            save_config(config, path)
+            self.assertEqual(load_config(path), config)
+
+    def test_file_delivery_rejects_non_boolean_strings(self):
+        for name in ("file_delivery_enabled", "auto_send_files", "file_allow_foreground"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                AppConfig.from_dict({name: "false"})
+
     def test_content_understanding_defaults_and_round_trip(self):
         defaults = AppConfig()
         self.assertFalse(defaults.understand_content)
@@ -160,6 +208,11 @@ class ConfigTests(unittest.TestCase):
             AppConfig.from_dict({"received_files_dir": "  D:/received  "}).received_files_dir,
             "D:/received",
         )
+
+    def test_default_chat_prompt_is_simple_and_natural(self):
+        self.assertEqual(AppConfig().system_prompt, DEFAULT_CHAT_PROMPT)
+        self.assertNotIn("客服", DEFAULT_CHAT_PROMPT)
+        self.assertLessEqual(len(DEFAULT_CHAT_PROMPT), 100)
 
     def test_builtin_template_is_generic(self):
         prompt = PROMPT_TEMPLATES["简洁回复"]

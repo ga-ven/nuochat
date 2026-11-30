@@ -8,7 +8,7 @@ from pathlib import Path
 from .config import default_config_path
 
 
-PENDING_STATUSES = {"待审核", "自动发送中", "发送失败"}
+PENDING_STATUSES = {"待审核", "自动发送中", "发送失败", "发送状态不确定"}
 
 
 @dataclass(frozen=True)
@@ -26,9 +26,14 @@ class ActivityRecord:
     total_tokens: int = 0
     model: str = ""
     context_messages: int = 0
+    visible_messages: int = 0
+    context_limit: int = 0
     recognized_text: str = ""
     model_input: str = ""
     content_summary: str = ""
+    channel_trace: str = ""
+    delivery_type: str = "text"
+    artifact_summary: str = ""
 
 
 @dataclass(frozen=True)
@@ -87,9 +92,14 @@ class ActivityStore:
                     total_tokens=max(0, int(item.get("total_tokens", 0))),
                     model=str(item.get("model", "")),
                     context_messages=max(0, int(item.get("context_messages", 0))),
+                    visible_messages=max(0, int(item.get("visible_messages", 0))),
+                    context_limit=max(0, int(item.get("context_limit", 0))),
                     recognized_text=str(item.get("recognized_text", "")),
                     model_input=str(item.get("model_input", "")),
                     content_summary=str(item.get("content_summary", "")),
+                    channel_trace=str(item.get("channel_trace", "")),
+                    delivery_type=str(item.get("delivery_type", "text")),
+                    artifact_summary=str(item.get("artifact_summary", "")),
                 ))
             except (KeyError, TypeError, ValueError):
                 continue

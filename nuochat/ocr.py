@@ -1,4 +1,5 @@
 import os
+import re
 
 import cv2
 import numpy as np
@@ -8,6 +9,16 @@ from .chat import normalize_title
 from .models import ChatImage, MessageLine
 
 _SCALED = {}
+_SYSTEM_TEXT = re.compile(
+    r"^(?:(?:今天|昨天|前天|星期[一二三四五六日天])?\s*\d{1,2}:\d{2}"
+    r"|(?:\d{2,4}年)?\d{1,2}月\d{1,2}日(?:\s*\d{1,2}:\d{2})?"
+    r"|以下为新消息|查看更多消息|以上是历史消息)$"
+)
+_FILE_NAME_TEXT = re.compile(r"\.[A-Za-z0-9]{1,8}(?:$|\s)", re.IGNORECASE)
+_SIZE_TEXT = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:KB|K|MB|M|GB|G|B|字节)(?=$|\s|[，。；！？、）】》])",
+    re.IGNORECASE,
+)
 
 
 def _region(crop):
@@ -36,6 +47,37 @@ def _bounds(box):
         return None
 
 
+def _dominant_region_color(crop, bounds):
+    left, top, right, bottom = (int(value) for value in bounds)
+    height = bottom - top
+    pad_x = max(4, int(height * 0.45))
+    pad_y = max(3, int(height * 0.40))
+    left = max(0, left - pad_x)
+    right = min(crop.shape[1], right + pad_x)
+    top = max(0, top - pad_y)
+    bottom = min(crop.shape[0], bottom + pad_y)
+    if right <= left or bottom <= top:
+        return None, 0.0
+    region = crop[top:bottom, left:right]
+    sample = region[::2, ::2].reshape(-1, 3)
+    if sample.size == 0:
+        return None, 0.0
+    quantized = (sample // 16) * 16
+    colors, counts = np.unique(quantized, axis=0, return_counts=True)
+    index = int(counts.argmax())
+    return tuple(int(value) for value in colors[index]), float(counts[index]) / len(sample)
+
+
+def _message_kind(crop, bounds, width):
+    # 微信我方气泡为绿色；长回复会靠左展开，仅按文本左边界会把本方消息误判为对方。
+    color, ratio = _dominant_region_color(crop, bounds)
+    if color is not None and ratio >= 0.35:
+        red, green, blue = color
+        if green - max(red, blue) >= 24:
+            return "out"
+    return "in" if bounds[0] < width * 0.45 else "out"
+
+
 def _texts(reader, crop):
     result, _ = reader(_region(crop), use_cls=False)
     texts = []
@@ -54,6 +96,56 @@ def _by_line(crops, padding=0):
         else:
             lines.append([y, [text]])
     return lines
+
+
+def _text_boxes(reader, crop):
+    result, _ = reader(_region(crop), use_cls=False)
+    boxes = []
+    for box, text, score in result or []:
+        bounds = _bounds(box)
+        if bounds and text.strip() and score >= 0.45:
+            left, top, right, bottom = bounds
+            boxes.append((left, top, right, bottom, text.strip()))
+    return boxes
+
+
+def _box_lines(boxes, padding=0):
+    lines = []
+    for item in sorted(boxes, key=lambda value: (value[1], value[0])):
+        if lines and abs(lines[-1][0][1] - item[1]) <= padding:
+            lines[-1].append(item)
+        else:
+            lines.append([item])
+    return [sorted(line, key=lambda value: value[0]) for line in lines]
+
+
+def _box_clusters(line):
+    clusters = []
+    for item in line:
+        gap = item[0] - clusters[-1][-1][2] if clusters else 0
+        maximum_gap = max(20.0, (item[3] - item[1]) * 1.5)
+        if not clusters or gap > maximum_gap:
+            clusters.append([item])
+        else:
+            clusters[-1].append(item)
+    return clusters
+
+
+def _join_cluster(cluster):
+    parts = []
+    previous = None
+    for left, top, right, bottom, text in sorted(cluster, key=lambda item: item[0]):
+        if previous is not None:
+            previous_left, previous_top, previous_right, previous_bottom, previous_text = previous
+            gap = left - previous_right
+            height = max(1.0, min(bottom - top, previous_bottom - previous_top))
+            if (gap > max(2.0, height * 0.25)
+                    and re.search(r"[A-Za-z0-9]$", previous_text)
+                    and re.match(r"[A-Za-z0-9]", text)):
+                parts.append(" ")
+        parts.append(text)
+        previous = (left, top, right, bottom, text)
+    return "".join(parts)
 
 
 def _encode_image(crop):
@@ -98,14 +190,52 @@ class WeChatOCR:
         for box, text, score in result or []:
             bounds = _bounds(box)
             if bounds and text.strip() and score >= 0.45:
-                detected.append((bounds[1] / scale, text.strip(), bounds[3] / scale))
-        choices = ["".join(line[1]) for line in _by_line(detected, padding=8)]
-        choices = [text for text in choices if normalize_title(text)]
-        return max(choices, key=len) if choices else ""
+                left, top, right, lower = (value / scale for value in bounds)
+                detected.append((top, text.strip(), lower, left, right))
+        lines = []
+        for item in sorted(detected, key=lambda value: (value[0], value[3])):
+            if lines and abs(lines[-1][0][0] - item[0]) <= 8:
+                lines[-1].append(item)
+            else:
+                lines.append([item])
+        choices = []
+        for line in lines:
+            clusters = []
+            for item in sorted(line, key=lambda value: value[3]):
+                gap = item[3] - clusters[-1][-1][4] if clusters else 0
+                maximum_gap = max(20.0, (item[2] - item[0]) * 1.5)
+                if not clusters or gap > maximum_gap:
+                    clusters.append([item])
+                else:
+                    clusters[-1].append(item)
+            for cluster in clusters:
+                text = _join_cluster([
+                    (item[3], item[0], item[4], item[2], item[1])
+                    for item in cluster
+                ])
+                if not normalize_title(text):
+                    continue
+                left = min(item[3] for item in cluster)
+                right = max(item[4] for item in cluster)
+                choices.append((left, right, text))
+        if not choices:
+            return ""
+        # 微信标题通常靠聊天区左侧；右侧可能同时存在图标文字，不能按整行拼接。
+        left_choices = [item for item in choices if item[0] <= crop.shape[1] * 0.30]
+        if left_choices:
+            # 标题从左侧开始；只合并紧邻标题的片段，避免把右侧较宽的图标文字选为标题。
+            leftmost = min(item[0] for item in left_choices)
+            title_zone = max(24.0, crop.shape[0] * 0.12)
+            left_choices = [item for item in left_choices
+                            if item[0] - leftmost <= title_zone]
+            choices = left_choices
+        return max(choices, key=lambda item: (item[1] - item[0], len(item[2])))[2]
 
     def rows(self, frame, x0, centers=None):
         height = frame.shape[0]
-        offset = max(0, height // 6)
+        # 会话列表从窗口上部约 12% 处开始；旧值 1/6 会裁掉第一行标题，
+        # 使首行未读只剩消息预览，无法匹配“文件传输助手”等真实会话名。
+        offset = max(0, int(height * 0.12))
         left, right = 5, int(x0) - 4
         if centers:
             tolerance = max(36, int(x0 * 0.10))
@@ -128,13 +258,18 @@ class WeChatOCR:
             if scale != 1:
                 crop = cv2.resize(crop, None, fx=scale, fy=scale,
                                   interpolation=cv2.INTER_CUBIC)
-            raw = _texts(self.reader, crop)
-            adjusted = [(top + y / scale, text, top + box_bottom / scale)
-                        for y, text, box_bottom in raw]
-            for line in _by_line(adjusted, padding=5):
-                text = "".join(line[1])
-                if text and normalize_title(text):
-                    rows.append((line[0], text))
+            raw = _text_boxes(self.reader, crop)
+            adjusted = [
+                (left / scale, top + y / scale, right / scale,
+                 top + box_bottom / scale, text)
+                for left, y, right, box_bottom, text in raw
+            ]
+            for line in _box_lines(adjusted, padding=5):
+                for cluster in _box_clusters(line):
+                    text = _join_cluster(cluster)
+                    if text and normalize_title(text):
+                        rows.append((min(item[1] for item in cluster), text))
+                        break
         return sorted(rows, key=lambda item: item[0])
 
     def images(self, frame, area, text_lines=None):
@@ -187,19 +322,29 @@ class WeChatOCR:
             ))
         return sorted(found_images, key=lambda image: image.y)
 
-    def messages(self, frame, area):
+    def messages(self, frame, area, short_text=False):
         crop = frame[area.y_top:area.y_in, area.x0:area.x1]
         detected, _ = self.reader(_region(crop), use_cls=False)
         bubble_width = max(8, int(crop.shape[1] * 0.30))
+        short_width = max(6, int(crop.shape[1] * 0.03))
         bubbles = []
         for box, text, _ in detected or []:
             text = text.strip()
             bounds = _bounds(box)
-            if not bounds or not text or bounds[2] - bounds[0] < bubble_width:
+            if not bounds or not text or _SYSTEM_TEXT.fullmatch("".join(text.split())):
                 continue
+            box_width = bounds[2] - bounds[0]
+            file_like = bool(_FILE_NAME_TEXT.search(text))
+            if box_width < bubble_width:
+                # 时间戳和系统提示居中显示，短消息贴近左右两侧。
+                if not file_like:
+                    if not short_text or box_width < short_width:
+                        continue
+                    center = (bounds[0] + bounds[2]) / 2 / max(1, crop.shape[1])
+                    if 0.34 <= center <= 0.66:
+                        continue
             left, top, right, bottom = (int(value) for value in bounds)
-            center_x = area.x0 + int(crop.shape[1] * 0.45)
-            kind = "in" if left < center_x else "out"
+            kind = _message_kind(crop, bounds, crop.shape[1])
             bubbles.append((int((top + bottom) / 2), left, top, right, bottom, text, kind))
         if not bubbles:
             return []
@@ -222,7 +367,37 @@ class WeChatOCR:
                 float(max(item[3] for item in members) + area.x0),
                 float(max(item[4] for item in members) + area.y_top),
             ))
-        return lines
+        enhanced = []
+        for line in lines:
+            if (not _FILE_NAME_TEXT.search(line.text) or _SIZE_TEXT.search(line.text)
+                    or re.search(r"[。！？!?；;]", line.text)):
+                enhanced.append(line)
+                continue
+            left = max(0, int(line.left - area.x0) - 20)
+            top = max(0, int(line.top - area.y_top) - 15)
+            right = min(crop.shape[1], int(line.right - area.x0) + 20)
+            bottom = min(crop.shape[0], int(line.bottom - area.y_top) + 60)
+            region = crop[top:bottom, left:right]
+            if region.size == 0:
+                enhanced.append(line)
+                continue
+            enlarged = cv2.resize(region, None, fx=3, fy=3,
+                                  interpolation=cv2.INTER_CUBIC)
+            result, _ = self.reader(_region(enlarged), use_cls=False)
+            sizes = []
+            for _, text, score in result or []:
+                if score < 0.45:
+                    continue
+                match = _SIZE_TEXT.search(text.strip())
+                if match and match.group(0) not in sizes:
+                    sizes.append(match.group(0))
+            if sizes:
+                line = MessageLine(
+                    line.kind, " ".join([line.text] + sizes), line.y,
+                    line.left, line.top, line.right, line.bottom,
+                )
+            enhanced.append(line)
+        return enhanced
 
     def document_text(self, frame, left=0, top=0, right=None, bottom=None):
         height, width = frame.shape[:2]

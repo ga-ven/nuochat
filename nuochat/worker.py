@@ -14,12 +14,16 @@ from . import automation, capture
 from .capture import per_monitor_dpi
 from .chat import (
     TEST_CHAT_TITLE, ConversationStore, is_group_title, is_system_chat, is_test_chat,
-    match_unread_rows, message_key, split_reply_chunks,
+    match_unread_rows, split_reply_chunks, title_key,
 )
 from .config import AppConfig
 from .content import (
     ContentReference, ContentResolver, FILE_DOWNLOAD_STABLE_SECONDS,
     extract_file_hint, is_article_card, is_file_card,
+)
+from .delivery import (
+    DeliveryError, DeliveryPlan, OutboundArtifact, build_delivery_plan,
+    default_generated_files_dir, normalize_artifact_name, purge_expired_artifacts,
 )
 from .engine import LLMClient, LLMError, build_model_messages, format_model_input
 from .ocr import WeChatOCR
@@ -35,6 +39,25 @@ class ReplyDraft:
     title: str
     text: str
     source_text: str
+    artifacts: tuple[OutboundArtifact, ...] = ()
+    next_step: int = 0
+    uncertain_step: int = -1
+
+    @property
+    def steps(self):
+        steps = [("text", chunk) for chunk in split_reply_chunks(self.text)]
+        steps.extend(("file", artifact) for artifact in self.artifacts)
+        return tuple(steps)
+
+    @property
+    def remaining_text(self) -> str:
+        return "\n".join(
+            value for kind, value in self.steps[self.next_step:] if kind == "text"
+        )
+
+
+class ArtifactVerificationError(RuntimeError):
+    pass
 
 
 def _format_recognized_messages(lines, images=None):
@@ -86,11 +109,12 @@ class CopilotWorker(QObject):
         self.guard = ReplyGuard()
         self.llm = LLMClient()
         self.content = ContentResolver(self.config)
+        self.delivery_root = default_generated_files_dir()
+        self._last_artifact_cleanup = 0.0
         self.ocr = None
         self.drafts = {}
         self.pending_sends = []
         self.message_hashes = {}
-        self._test_sent_messages = set()
         self.current_title = ""
         self._stopped = False
         self._session_locked = threading.Event()
@@ -130,6 +154,9 @@ class CopilotWorker(QObject):
 
     def send_draft(self, request_id):
         self.commands.put(("send", request_id))
+
+    def retry_draft(self, request_id):
+        self.commands.put(("retry", request_id))
 
     def discard_draft(self, request_id):
         self.commands.put(("discard", request_id))
@@ -171,6 +198,7 @@ class CopilotWorker(QObject):
         if not chain:
             raise LLMError("请先在设置中至少配置一个可用的大模型通道")
         failures = []
+        trace = []
         for slot, label, config, api_key in chain:
             try:
                 kwargs = {"images": images}
@@ -181,18 +209,26 @@ class CopilotWorker(QObject):
                 )
             except Exception as error:
                 failures.append(f"{label}通道（{type(error).__name__}）")
+                trace.append(f"{label}：失败（{type(error).__name__}）")
                 self.signals.log.emit(
                     "错误", f"{title}：{label}通道请求失败（{type(error).__name__}）")
                 continue
             text = (result.text or "").strip()
             if not text:
                 failures.append(f"{label}通道（空回复）")
+                trace.append(f"{label}：空回复")
                 self.signals.log.emit("错误", f"{title}：{label}通道返回了空回复")
                 continue
+            trace.append(f"{label}：成功（{result.model or config.model}）")
             if slot != "primary":
                 self.signals.log.emit("模型", f"{title}：已切换到{label}通道")
-            return replace(result, text=text, model=result.model or config.model)
-        raise LLMError("所有通道均失败：" + "，".join(failures))
+            return replace(
+                result, text=text, model=result.model or config.model,
+                channel_trace="\n".join(trace),
+            )
+        error = LLMError("所有通道均失败：" + "，".join(failures))
+        error.channel_trace = "\n".join(trace)
+        raise error
 
     def _paused_by_lock(self):
         return self.config.pause_when_locked and self._session_locked.is_set()
@@ -238,7 +274,6 @@ class CopilotWorker(QObject):
         self.guard = ReplyGuard(config.reply_cooldown, config.hourly_limit)
         if config.test_mode and not was_test_mode:
             self._cancel_pending_sends(emit_drafts=False)
-            self._test_sent_messages.clear()
         if isinstance(api_keys, str):
             api_keys = {"primary": api_keys}
         self.api_keys = {str(slot): str(value) for slot, value in (api_keys or {}).items()
@@ -247,6 +282,16 @@ class CopilotWorker(QObject):
         auto_send_active = config.auto_send or config.test_mode
         if not auto_send_active or not config.monitoring:
             self._cancel_pending_sends()
+        else:
+            waiting = []
+            for due, request_id in self.pending_sends:
+                draft = self.drafts.get(request_id)
+                if draft and draft.artifacts and not config.auto_send_files:
+                    self.signals.activity_resolved.emit(request_id, "待审核")
+                    self.signals.draft.emit(draft)
+                else:
+                    waiting.append((due, request_id))
+            self.pending_sends = waiting
         self.signals.connected.emit(bool(self.api_keys))
         if not self.api_keys:
             self.signals.status.emit("请先配置大模型 API Key")
@@ -271,6 +316,13 @@ class CopilotWorker(QObject):
                     self.signals.draft.emit(draft)
                 else:
                     self.drafts.pop(request_id, None)
+
+    def _auto_send_allowed(self, draft):
+        if not (self.config.auto_send or self.config.test_mode):
+            return False
+        if draft.artifacts and not self.config.auto_send_files:
+            return False
+        return True
 
     def _random_reply_delay(self):
         if not self.config.random_reply_delay:
@@ -308,6 +360,10 @@ class CopilotWorker(QObject):
                 remaining.append((due, request_id))
                 continue
             draft = self.drafts.get(request_id)
+            if draft and not self._auto_send_allowed(draft):
+                self.signals.activity_resolved.emit(request_id, "待审核")
+                self.signals.draft.emit(draft)
+                continue
             if draft and not self._send(draft) and self._paused_by_lock():
                 remaining.append((due, request_id))
         self.pending_sends = remaining
@@ -323,14 +379,19 @@ class CopilotWorker(QObject):
                 self.signals.status.emit("未发现聊天窗口窗口，请先登录聊天窗口")
             return instances
         except Exception as error:
-            self.signals.status.emit(f"聊天窗口扫描失败：{type(error).__name__}")
+            detail = str(error).strip()
+            suffix = f"：{detail}" if detail else ""
+            self.signals.status.emit(f"聊天窗口扫描失败：{type(error).__name__}{suffix}")
             return []
 
-    def _snapshot(self, instance_id):
+    def _snapshot(self, instance_id, previous_frame=None):
         instance = capture.resolve_instance(instance_id)
-        frame, _ = capture.wait_for_frame(instance.hwnd)
+        if previous_frame is None:
+            frame, _ = capture.wait_for_frame(instance.hwnd)
+        else:
+            frame, _ = capture.wait_for_changed_frame(instance.hwnd, previous_frame)
         if frame is None:
-            raise RuntimeError("聊天窗口画面抓取失败，请确认窗口未被完全遮挡")
+            raise RuntimeError("聊天窗口画面抓取失败，请恢复并保持窗口可见（程序不会自动弹出窗口）")
         instance = capture.resolve_instance(instance_id)
         area = capture.locate_chat_area(frame)
         if area is None:
@@ -339,12 +400,7 @@ class CopilotWorker(QObject):
 
     @staticmethod
     def _normalize_recipient_title(value):
-        # 保留有意义的句点、空格和群聊编号，仅清理首尾空白与尾部省略号。
-        title = re.sub(r"\s+", " ", value or "").strip()
-        title = re.sub(r"(?:\s*(?:…+|\.{3,}))+\s*$", "", title).strip()
-        if re.search(r"[\u3400-\u9fff]", title):
-            title = re.sub(r"\s+", "", title)
-        return title
+        return title_key(value)
 
     def _valid_title(self, candidate, actual):
         if self.config.test_mode:
@@ -352,6 +408,17 @@ class CopilotWorker(QObject):
         wanted = self._normalize_recipient_title(candidate)
         found = self._normalize_recipient_title(actual)
         return bool(wanted and found and wanted == found)
+
+    def _is_sent_message(self, title, text):
+        memory = self.memory.get(title)
+        hint = extract_file_hint(text)
+        if hint and is_file_card(text) \
+                and memory.is_sent_file(normalize_artifact_name(hint.name)):
+            return True
+        return memory.is_sent_text(text)
+
+    def _is_test_sent(self, text):
+        return self._is_sent_message(TEST_CHAT_TITLE, text)
 
     def _content_point(self, line, area):
         if line.right > line.left and line.bottom > line.top:
@@ -367,15 +434,10 @@ class CopilotWorker(QObject):
             return False
 
     def _close_overlay(self, instance_id, title):
-        try:
-            automation.press_escape(instance_id)
-            time.sleep(0.3)
-        except Exception:
-            pass
         if self._conversation_visible(instance_id, title):
             return True
         try:
-            automation.press_back(instance_id)
+            automation.press_escape(instance_id)
             time.sleep(0.3)
         except Exception:
             pass
@@ -562,7 +624,7 @@ class CopilotWorker(QObject):
                     return
                 candidate = candidates[0]
                 automation.click_row(instance.instance_id, candidate.y)
-                instance, frame, area = self._snapshot(instance.instance_id)
+                instance, frame, area = self._snapshot(instance.instance_id, previous_frame=frame)
                 actual = ocr.title(frame, area)
                 if not self._valid_title(candidate.title, actual):
                     self.signals.status.emit("测试模式：文件传输助手标题校验失败，本轮跳过")
@@ -578,7 +640,7 @@ class CopilotWorker(QObject):
                 if candidates:
                     candidate = candidates[0]
                     automation.click_row(instance.instance_id, candidate.y)
-                    instance, frame, area = self._snapshot(instance.instance_id)
+                    instance, frame, area = self._snapshot(instance.instance_id, previous_frame=frame)
                     actual = ocr.title(frame, area)
                     if not self._valid_title(candidate.title, actual):
                         self.signals.status.emit("测试模式：文件传输助手标题校验失败，本轮跳过")
@@ -588,18 +650,26 @@ class CopilotWorker(QObject):
             rows = ocr.rows(frame, area.x0, badges)
             candidates = match_unread_rows(
                 badges, rows, title, area.x0, skip_system=self.config.skip_system)
-            if not candidates:
-                self.signals.status.emit("未读扫描：没有可确认的客户会话")
-                return
-            candidate = candidates[0]
-            automation.click_row(instance.instance_id, candidate.y)
-            instance, frame, area = self._snapshot(instance.instance_id)
-            actual = ocr.title(frame, area)
-            if not self._valid_title(candidate.title, actual):
-                self.signals.status.emit("未读扫描：会话标题校验失败，本轮跳过")
-                return
-            title, candidate_title, switched = actual, actual, True
-            self.signals.log.emit("系统", f"已打开未读会话：{title}")
+            if candidates:
+                candidate = candidates[0]
+                automation.click_row(instance.instance_id, candidate.y)
+                instance, frame, area = self._snapshot(instance.instance_id, previous_frame=frame)
+                actual = ocr.title(frame, area)
+                if not self._valid_title(candidate.title, actual):
+                    self.signals.status.emit("未读扫描：会话标题校验失败，本轮跳过")
+                    return
+                title, candidate_title, switched = actual, actual, True
+            else:
+                current_candidates = match_unread_rows(
+                    badges, rows, title, area.x0,
+                    skip_system=self.config.skip_system, include_current=True,
+                )
+                if not current_candidates:
+                    self.signals.status.emit("未读扫描：没有可确认的客户会话")
+                    return
+                # 新消息就在当前已打开的会话里：直接读取，不重复点击列表行，
+                # 避免把带消息预览的 OCR 标题拿去和真实标题做严格相等校验。
+                candidate_title = title
         if not title:
             self.signals.status.emit("未识别到当前会话标题，本轮跳过")
             return
@@ -609,33 +679,71 @@ class CopilotWorker(QObject):
                      or (not self.config.reply_groups and is_group_title(title)))):
             self.signals.status.emit(f"正在跳过系统或群会话：{title}")
             return
-        lines = ocr.messages(frame, area)
+        raw_lines = ocr.messages(frame, area, short_text=self.config.test_mode)
+        lines = raw_lines
         images = ocr.images(frame, area, lines) if self.config.understand_images else []
+        memory = self.memory.get(title)
+        unobserved_raw = memory.unobserved_lines(raw_lines)
+        unobserved_ids = {id(line) for line in unobserved_raw}
+        # 红点只用于触发扫描；只纠偏锚点之后的新行，历史同内容气泡不参与过滤。
         if self.config.test_mode and is_test_chat(title):
             lines = [
-                replace(line, kind="out" if message_key(line.text) in self._test_sent_messages else "in")
-                for line in lines
+                replace(
+                    line,
+                    kind="out" if id(line) in unobserved_ids
+                    and self._is_test_sent(line.text) else "in",
+                )
+                for line in raw_lines
             ]
             images = [replace(image, kind="in") for image in images]
+        else:
+            lines = [
+                replace(
+                    line,
+                    kind="out" if id(line) in unobserved_ids
+                    and self._is_sent_message(title, line.text) else line.kind,
+                )
+                for line in raw_lines
+            ]
         if not lines and not images:
             self.signals.status.emit(f"{title}：暂未识别到消息")
             return
+        if switched:
+            self.signals.log.emit("系统", f"已打开未读会话：{title}")
         digest = hashlib.sha1(frame[area.y_top:area.y_in].tobytes()).digest()
-        memory = self.memory.get(title)
         first_visit = not memory.initialized
         if digest == self.message_hashes.get(title):
             self.signals.status.emit(f"监听中：{title}")
             return
-        fresh_lines = memory.preview(lines, allow_latest=bool(candidate_title))
-        fresh_images = memory.preview_images(images, allow_latest=bool(candidate_title))
+        # 已发送内容只在本次发送后的短暂窗口内纠偏；确认新出现后立即释放，
+        # 客户之后引用同样文字或发送同名文件仍按新消息处理。
+        memory.acknowledge_sent_texts(line.text for line in unobserved_raw)
+        sent_file_names = set()
+        for line in unobserved_raw:
+            hint = extract_file_hint(line.text)
+            if hint and is_file_card(line.text):
+                name = normalize_artifact_name(hint.name)
+                if memory.is_sent_file(name):
+                    sent_file_names.add(name)
+        memory.acknowledge_sent_files(sent_file_names)
+        # 当前会话已有基线时，红点误报不能再通过“最新一条”兜底触发回复。
+        # 只有首次进入或确实切换到未读会话时，才允许无锚点取最新消息。
+        allow_latest = bool(candidate_title) and (switched or not memory.initialized)
+        fresh_lines = memory.preview(lines, allow_latest=allow_latest)
+        fresh_images = memory.preview_images(images, allow_latest=allow_latest)
+        # 最后一道自我回复保护：即使 OCR 把本方气泡误判为 in，也不能拿刚发送的内容再次请求模型。
+        fresh_lines = [
+            line for line in fresh_lines
+            if line.kind != "in" or not memory.is_sent_text(line.text)
+        ]
         events = [(line.y, line.text, None) for line in fresh_lines]
         events.extend(
             (image.y, f"[图片:{hashlib.sha1(image.data).hexdigest()[:12]}]", image)
             for image in fresh_images
         )
         if not events:
-            memory.observe(lines, allow_latest=bool(candidate_title))
-            memory.observe_images(images, allow_latest=bool(candidate_title))
+            memory.observe(lines, allow_latest=allow_latest)
+            memory.observe_images(images, allow_latest=allow_latest)
             self.message_hashes[title] = digest
             if first_visit and not switched:
                 self.signals.log.emit("系统", f"已建立会话基线：{title}")
@@ -653,8 +761,8 @@ class CopilotWorker(QObject):
             self.signals.status.emit(f"内容读取后会话已切换，已暂停回复：{title}")
             return
         # 只有确认回到原会话后才提交扫描状态，失败时下一轮可重试同一消息。
-        memory.observe(lines, allow_latest=bool(candidate_title))
-        memory.observe_images(images, allow_latest=bool(candidate_title))
+        memory.observe(lines, allow_latest=allow_latest)
+        memory.observe_images(images, allow_latest=allow_latest)
         self.message_hashes[title] = digest
         if references:
             self._generate_reply(
@@ -704,22 +812,38 @@ class CopilotWorker(QObject):
                 had_image=bool(images),
                 model=self.config.model,
                 context_messages=min(self.config.context_messages, len(lines)),
+                visible_messages=len(lines),
+                context_limit=self.config.context_messages,
                 recognized_text=recognized_text,
                 model_input=model_input,
                 content_summary=content_summary,
+                channel_trace=getattr(error, "channel_trace", ""),
             )
             self.signals.activity.emit(activity)
             self.signals.log.emit("错误", f"{title}：模型请求失败（{error}）")
             self.signals.status.emit("模型请求失败，未发送任何内容")
             return
-        draft = ReplyDraft(request_id, instance_id, title, result.text, source_text)
+        try:
+            recent_incoming = [line.text for line in lines if line.kind == "in"][-3:]
+            delivery_source = "\n".join([source_text, *recent_incoming])[-2000:]
+            plan = build_delivery_plan(
+                result.text, delivery_source, self.config, request_id,
+                root=self.delivery_root,
+            )
+        except DeliveryError as error:
+            self.signals.log.emit("附件", f"{title}：{error}，已保留为文字回复")
+            plan = DeliveryPlan(result.text)
+        draft = ReplyDraft(
+            request_id, instance_id, title, plan.caption, source_text,
+            artifacts=plan.artifacts,
+        )
         self.drafts[request_id] = draft
-        auto_send = self.config.auto_send or self.config.test_mode
+        auto_send = self._auto_send_allowed(draft)
         activity = ActivityRecord(
             request_id=request_id,
             timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
             title=title,
-            reply=result.text[:4000],
+            reply=(plan.caption if plan.artifacts else result.text)[:4000],
             source_text=source_text[:1000],
             status="自动发送中" if auto_send else "待审核",
             auto_send=auto_send,
@@ -729,12 +853,21 @@ class CopilotWorker(QObject):
             total_tokens=result.usage.total_tokens,
             model=result.model,
             context_messages=min(self.config.context_messages, len(lines)),
+            visible_messages=len(lines),
+            context_limit=self.config.context_messages,
             recognized_text=recognized_text,
             model_input=model_input,
             content_summary=content_summary,
+            channel_trace=result.channel_trace,
+            delivery_type="file" if plan.artifacts else "text",
+            artifact_summary=plan.artifact_summary,
         )
         self.signals.activity.emit(activity)
-        self.signals.log.emit("模型", f"{title}：已生成待审核回复")
+        if plan.artifacts:
+            self.signals.log.emit(
+                "附件", f"{title}：已生成 {len(plan.artifacts)} 个附件：{plan.artifact_summary}")
+        else:
+            self.signals.log.emit("模型", f"{title}：已生成待审核回复")
         if auto_send:
             delay = self._random_reply_delay()
             if delay > 0:
@@ -746,28 +879,111 @@ class CopilotWorker(QObject):
                     self.pending_sends.append((time.monotonic(), request_id))
         else:
             self.signals.draft.emit(draft)
-            self.signals.status.emit(f"有待审核回复：{title}")
+            if plan.artifacts:
+                self.signals.status.emit(f"附件回复待审核：{title}")
+            else:
+                self.signals.status.emit(f"有待审核回复：{title}")
+
+    @staticmethod
+    def _artifact_card_matches(line, artifact):
+        if line.kind != "out":
+            return False
+        hint = extract_file_hint(line.text)
+        if hint is None:
+            return False
+        if normalize_artifact_name(hint.name) != normalize_artifact_name(artifact.filename):
+            return False
+        if hint.size_bytes and abs(hint.size_bytes - artifact.size) \
+                > max(hint.size_tolerance_bytes, artifact.size * 0.02, 64):
+            return False
+        if is_file_card(line.text):
+            return True
+        # 某些微信版本只让我方文件卡片识别出文件名，漏掉“448B”等大小文本。
+        # 仅接受与目标附件完全同名的独立文件名，避免把普通提及误判为已发送。
+        standalone = re.sub(
+            r"^(?:\[文件\]|文件[:：]|附件[:：])\s*", "", line.text or "",
+        ).strip()
+        return normalize_artifact_name(standalone) == normalize_artifact_name(artifact.filename)
+
+    def _verify_artifact_sent(self, instance_id, title, artifact, area):
+        last_error = None
+        for _ in range(8):
+            try:
+                instance, frame, current_area = self._snapshot(instance_id)
+                actual = self._get_ocr().title(frame, current_area)
+                if not self._valid_title(title, actual):
+                    raise RuntimeError("会话已切换，为避免发错对象已停止")
+                lines = self._get_ocr().messages(frame, current_area)
+                if any(self._artifact_card_matches(line, artifact) for line in lines):
+                    return
+            except RuntimeError as error:
+                if "会话已切换" in str(error):
+                    raise
+                last_error = error
+            except Exception as error:
+                last_error = error
+            time.sleep(0.4)
+        detail = f"（{type(last_error).__name__}）" if last_error else ""
+        raise ArtifactVerificationError(
+            f"附件已提交发送，但未在聊天区确认文件卡片：{artifact.filename}{detail}"
+        )
+
+    def _send_artifact(self, instance_id, title, area, artifact):
+        automation.send_file(
+            instance_id, area, artifact.path,
+            allow_foreground=self.config.file_allow_foreground,
+        )
+        # 提交成功即记录；即使随后核对失败，也不能把已发出的文件卡片当成新输入。
+        memory = self.memory.get(title)
+        filename = normalize_artifact_name(artifact.filename)
+        previously_visible = False
+        for line in memory.last_lines:
+            hint = extract_file_hint(line.text)
+            if hint and is_file_card(line.text) \
+                    and normalize_artifact_name(hint.name) == filename:
+                previously_visible = True
+                break
+        memory.remember_sent_file(filename, allow_match=not previously_visible)
+        try:
+            self._verify_artifact_sent(instance_id, title, artifact, area)
+        except ArtifactVerificationError:
+            raise
+        except Exception as error:
+            raise ArtifactVerificationError(
+                f"附件已提交发送，但核对失败：{artifact.filename}（{error}）"
+            ) from error
 
     def _send(self, draft):
         if self._paused_by_lock():
             self.signals.status.emit("Windows 会话已锁屏，回复将在解锁后继续发送")
             return False
-        chunks = split_reply_chunks(draft.text)
-        next_index = 0
+        steps = draft.steps
+        next_index = max(0, min(draft.next_step, len(steps)))
         try:
+            if draft.uncertain_step == next_index:
+                self.signals.status.emit(
+                    f"附件发送状态不确定，请先在微信核对：{draft.title}")
+                return False
             decision = self.guard.check(
                 draft.title, draft.source_text, reply_groups=self.config.reply_groups,
                 skip_system=self.config.skip_system, test_mode=self.config.test_mode,
             )
             if not decision.allowed:
                 raise RuntimeError(decision.reason)
-            if not chunks:
+            if not steps:
                 raise RuntimeError("回复内容为空")
-            if len(chunks) > 1:
-                self.signals.log.emit("发送", f"{draft.title}：将分 {len(chunks)} 条发送")
-            for index, chunk in enumerate(chunks):
+            if next_index >= len(steps):
+                self.guard.mark_sent(draft.title, draft.source_text)
+                self.drafts.pop(draft.request_id, None)
+                self.signals.activity_resolved.emit(draft.request_id, "已发送")
+                self.signals.draft_resolved.emit(draft.request_id, True)
+                return True
+            text_steps = sum(1 for kind, _ in steps if kind == "text")
+            if text_steps > 1:
+                self.signals.log.emit("发送", f"{draft.title}：将分 {text_steps} 条发送文字")
+            for index in range(next_index, len(steps)):
                 if self._paused_by_lock():
-                    pending = replace(draft, text="\n".join(chunks[index:]))
+                    pending = replace(draft, next_step=index)
                     self.drafts[draft.request_id] = pending
                     self.signals.activity_resolved.emit(draft.request_id, "待审核")
                     self.signals.draft.emit(pending)
@@ -778,14 +994,21 @@ class CopilotWorker(QObject):
                 actual = self._get_ocr().title(frame, area)
                 if not self._valid_title(draft.title, actual):
                     raise RuntimeError("会话已切换，为避免发错对象已停止")
-                self.signals.status.emit(
-                    f"正在分段发送 {index + 1}/{len(chunks)}：{draft.title}")
-                automation.fill_reply(draft.instance_id, area, chunk)
-                automation.send_filled_reply(draft.instance_id, area)
-                if self.config.test_mode:
-                    self._test_sent_messages.add(message_key(chunk))
+                kind, value = steps[index]
+                if kind == "text":
+                    self.signals.status.emit(
+                        f"正在分段发送 {index + 1}/{len(steps)}：{draft.title}")
+                    automation.fill_reply(draft.instance_id, area, value)
+                    automation.send_filled_reply(draft.instance_id, area)
+                    self.memory.get(draft.title).remember_sent_text(value)
+                else:
+                    self.signals.status.emit(
+                        f"正在发送附件 {index - text_steps + 1}/{len(draft.artifacts)}："
+                        f"{value.filename} → {draft.title}")
+                    self._send_artifact(draft.instance_id, draft.title, area, value)
                 next_index = index + 1
-                if next_index < len(chunks):
+                self.drafts[draft.request_id] = replace(draft, next_step=next_index)
+                if next_index < len(steps):
                     gap = round(random.uniform(1.2, 3.6), 1)
                     time.sleep(gap)
             self.guard.mark_sent(draft.title, draft.source_text)
@@ -796,16 +1019,21 @@ class CopilotWorker(QObject):
             self.signals.draft_resolved.emit(draft.request_id, True)
             return True
         except Exception as error:
+            uncertain = next_index if isinstance(error, ArtifactVerificationError) else -1
             self.signals.log.emit("发送", f"{draft.title}：发送失败（{error}）")
-            remaining = chunks[next_index:] if chunks else [draft.text]
-            if remaining:
-                pending = replace(draft, text="\n".join(remaining))
-                self.drafts[draft.request_id] = pending
-                self.signals.status.emit(f"发送失败，剩余内容已转为待审核：{draft.title}")
-                self.signals.draft.emit(pending)
+            pending = replace(
+                draft, next_step=next_index,
+                uncertain_step=uncertain,
+            )
+            self.drafts[draft.request_id] = pending
+            status = "发送状态不确定" if uncertain >= 0 else "发送失败"
+            if uncertain >= 0:
+                self.signals.status.emit(
+                    f"附件可能已发送，请先在微信核对再重试：{draft.title}")
             else:
-                self.drafts.pop(draft.request_id, None)
-            self.signals.activity_resolved.emit(draft.request_id, "发送失败")
+                self.signals.status.emit(f"发送失败，剩余内容已转为待审核：{draft.title}")
+            self.signals.draft.emit(pending)
+            self.signals.activity_resolved.emit(draft.request_id, status)
             self.signals.draft_resolved.emit(draft.request_id, False)
 
     def _command(self, name, payload):
@@ -816,7 +1044,6 @@ class CopilotWorker(QObject):
             self.instance_id = payload
             self.current_title = ""
             self.message_hashes.clear()
-            self._test_sent_messages.clear()
             self.memory.clear()
             self.guard = ReplyGuard(self.config.reply_cooldown, self.config.hourly_limit)
             if payload:
@@ -849,13 +1076,25 @@ class CopilotWorker(QObject):
                 actual = self._get_ocr().title(frame, area)
                 if not self._valid_title(draft.title, actual):
                     raise RuntimeError("会话已切换，为避免填错对象已停止")
-                automation.fill_reply(draft.instance_id, area, draft.text)
+                remaining_text = draft.remaining_text
+                if not remaining_text:
+                    self.signals.log.emit(
+                        "填入", f"{draft.title}：剩余内容仅包含附件，请使用“确认发送”")
+                    return
+                automation.fill_reply(draft.instance_id, area, remaining_text)
                 self.signals.log.emit("填入", f"已填入：{draft.title}")
             except Exception as error:
                 self.signals.log.emit("填入", f"填入失败：{error}")
         elif name == "send":
             draft = self.drafts.get(payload)
             if draft:
+                self._send(draft)
+        elif name == "retry":
+            draft = self.drafts.get(payload)
+            if draft:
+                draft = replace(draft, uncertain_step=-1)
+                self.drafts[payload] = draft
+                self.signals.activity_resolved.emit(payload, "待审核")
                 self._send(draft)
         elif name == "discard":
             if self.drafts.pop(payload, None):
@@ -877,9 +1116,27 @@ class CopilotWorker(QObject):
                     self.signals.log.emit(
                         "连接", f"{label}通道（{config.model}）测试失败：{type(error).__name__}")
 
+    def _cleanup_artifacts(self):
+        protected = [
+            artifact.path
+            for draft in self.drafts.values()
+            for artifact in draft.artifacts
+        ]
+        try:
+            removed = purge_expired_artifacts(
+                self.delivery_root, self.config.file_retention_hours,
+                protected_paths=protected,
+            )
+            if removed:
+                self.signals.log.emit("附件", f"已清理 {removed} 个过期附件目录")
+        except Exception as error:
+            self.signals.log.emit("附件", f"过期附件清理失败：{type(error).__name__}")
+
     def run(self):
         with per_monitor_dpi():
             try:
+                self._cleanup_artifacts()
+                self._last_artifact_cleanup = time.monotonic()
                 self._refresh_instances()
                 next_instances = time.monotonic() + 2
                 next_scan = 0
@@ -895,6 +1152,9 @@ class CopilotWorker(QObject):
                         pass
                     self._dispatch_pending_sends()
                     now = time.monotonic()
+                    if now - self._last_artifact_cleanup >= 3600:
+                        self._cleanup_artifacts()
+                        self._last_artifact_cleanup = now
                     if self.config.monitoring and not self._paused_by_lock() and now >= next_instances:
                         self._refresh_instances()
                         next_instances = now + 2
@@ -910,6 +1170,7 @@ class CopilotWorker(QObject):
                             delay = self._report_scan_error(error)
                         next_scan = time.monotonic() + delay
             finally:
+                capture.close_captures()
                 if self._sleep_inhibited or self._display_inhibited:
                     set_sleep_inhibition(False)
                     self._sleep_inhibited = False

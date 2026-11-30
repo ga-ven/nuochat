@@ -1,8 +1,10 @@
+import hashlib
 import unittest
+from unittest.mock import patch
 
 from nuochat.chat import (
     TEST_CHAT_TITLE, ConversationMemory, is_group_title, is_system_chat, is_test_chat,
-    match_unread_rows, message_key, normalize_title, split_reply_chunks,
+    match_unread_rows, message_key, normalize_title, split_reply_chunks, title_key,
 )
 from nuochat.models import ChatImage, MessageLine
 
@@ -10,6 +12,10 @@ from nuochat.models import ChatImage, MessageLine
 class ChatTests(unittest.TestCase):
     def test_titles(self):
         self.assertEqual(normalize_title(" 项目群（3） "), "项目群")
+        self.assertEqual(title_key(" 项目群（3） "), "项目群（3）")
+        self.assertEqual(title_key("A B"), "A B")
+        self.assertEqual(title_key("A B"), title_key(" A B "))
+        self.assertNotEqual(title_key("A B"), title_key("AB"))
         self.assertTrue(is_group_title("项目群(12)"))
         self.assertTrue(is_system_chat("微信团队：新通知"))
         self.assertFalse(is_system_chat("客户张三"))
@@ -43,10 +49,34 @@ class ChatTests(unittest.TestCase):
         )
         self.assertEqual([item.title for item in candidates], [TEST_CHAT_TITLE])
 
+    def test_unread_matching_can_include_current_customer_chat(self):
+        rows = [(100, "客户甲方便的话，请发我资料")]
+        self.assertEqual(
+            match_unread_rows([100], rows, "客户甲", 300),
+            [],
+        )
+        candidates = match_unread_rows(
+            [100], rows, "客户甲", 300, include_current=True,
+        )
+        self.assertEqual([item.title for item in candidates], [rows[0][1]])
+
     def test_unread_matching_finds_test_chat_from_similarly_named_current_chat(self):
         rows = [(100, TEST_CHAT_TITLE), (200, "文件传输助手测试")]
         candidates = match_unread_rows(
             [100], rows, "文件传输助手测试", 300,
+            skip_system=False, only_title=TEST_CHAT_TITLE,
+        )
+        self.assertEqual([item.title for item in candidates], [TEST_CHAT_TITLE])
+
+    def test_unread_matching_ignores_chinese_badge_and_split_timestamp(self):
+        rows = [
+            (157, "一"),
+            (162, TEST_CHAT_TITLE),
+            (168, "昨天 13:54"),
+            (203, "https://example.com/ 请读..."),
+        ]
+        candidates = match_unread_rows(
+            [163], rows, "心平气和，福蕴孙家(9)", 537,
             skip_system=False, only_title=TEST_CHAT_TITLE,
         )
         self.assertEqual([item.title for item in candidates], [TEST_CHAT_TITLE])
@@ -74,20 +104,83 @@ class ChatTests(unittest.TestCase):
         rows = [(200, "deep breath08:14"), (205, "最新消息预览")]
         candidates = match_unread_rows([204, 214], rows, "", 300)
         self.assertEqual([item.title for item in candidates], ["deep breath"])
-        self.assertEqual(match_unread_rows([204], rows, "deepbreath", 300), [])
+        self.assertEqual(match_unread_rows([204], rows, "deep breath", 300), [])
+        self.assertEqual(
+            [item.title for item in match_unread_rows([204], rows, "deepbreath", 300)],
+            ["deep breath"],
+        )
+
+    def test_unread_matching_preserves_group_numbers_and_strips_badge_count(self):
+        rows = [
+            (200, "项目群（3）"),
+            (400, "项目群（4）99+昨天17:27"),
+            (405, "最新消息预览"),
+        ]
+        candidates = match_unread_rows([204, 404], rows, "项目群（3）", 300)
+        self.assertEqual([item.title for item in candidates], ["项目群（4）"])
+
+    def test_unread_matching_does_not_suppress_similarly_named_chat(self):
+        rows = [(200, "张三（备用）")]
+        candidates = match_unread_rows([204], rows, "张三", 300)
+        self.assertEqual([item.title for item in candidates], ["张三（备用）"])
+
+    def test_unread_matching_does_not_treat_preview_as_system_title(self):
+        rows = [(200, "项目群（4）"), (205, "公众号文章预览")]
+        candidates = match_unread_rows([204], rows, "", 300)
+        self.assertEqual([item.title for item in candidates], ["项目群（4）"])
 
     def test_split_reply_chunks_preserves_natural_sentences(self):
         self.assertEqual(
             split_reply_chunks("你好！很高兴认识你。\n请问有什么可以帮你？"),
-            ["你好！", "很高兴认识你。", "请问有什么可以帮你？"],
+            ["你好！很高兴认识你。\n请问有什么可以帮你？"],
         )
         self.assertEqual(
             split_reply_chunks("Hello! How can I help? I am here."),
-            ["Hello!", "How can I help?", "I am here."],
+            ["Hello! How can I help? I am here."],
         )
         self.assertEqual(
             split_reply_chunks("版本号是3.14，明天见。好的"),
-            ["版本号是3.14，明天见。", "好的"],
+            ["版本号是3.14，明天见。好的"],
+        )
+
+    def test_long_reply_groups_complete_sentences_instead_of_one_sentence_per_message(self):
+        first = "第一项说明：" + "甲" * 64 + "。"
+        second = "第二项说明：" + "乙" * 64 + "。"
+        third = "第三项说明：" + "丙" * 64 + "。"
+        self.assertEqual(
+            split_reply_chunks(first + second + third),
+            [first + second, third],
+        )
+
+    def test_long_sentence_split_keeps_break_punctuation_on_previous_chunk(self):
+        first = "甲" * 170 + "，"
+        second = "乙" * 20 + "。"
+        chunks = split_reply_chunks(first + second)
+        self.assertEqual(chunks, [first, second])
+        self.assertTrue(chunks[0].endswith("，"))
+        self.assertFalse(chunks[1].startswith("，"))
+
+    def test_decimal_and_abbreviation_are_not_sentence_boundaries(self):
+        text = "Mr. Smith knows version 3.14. He will come."
+        self.assertEqual(
+            split_reply_chunks(text, max_chars=40, target_chars=20),
+            ["Mr. Smith knows version 3.14.", "He will come."],
+        )
+
+    def test_code_and_urls_remain_intact_inside_chunks(self):
+        code = "```python\nprint(\"你好！\")\nprint(\"世界！\")\n```"
+        url = "https://example.com/a?x=1"
+        reply = "说明" * 60 + "。" + code + "请看" + url + "。"
+        chunks = split_reply_chunks(reply)
+        self.assertTrue(any(code in chunk for chunk in chunks))
+        self.assertTrue(any(url in chunk for chunk in chunks))
+
+    def test_short_acknowledgement_does_not_become_a_separate_message(self):
+        first = "甲" * 120 + "。"
+        second = "乙" * 60 + "。"
+        self.assertEqual(
+            split_reply_chunks(first + second + "好的。"),
+            [first, second + "好的。"],
         )
 
     def test_memory_baseline_and_new_messages(self):
@@ -101,29 +194,140 @@ class ChatTests(unittest.TestCase):
 
     def test_memory_preview_does_not_consume_new_messages(self):
         memory = ConversationMemory()
-        memory.initialized = True
-        memory.floor_y = 10
+        history = MessageLine("in", "历史消息", 5)
+        memory.observe([history])
         line = MessageLine("in", "新消息", 20)
         duplicate = MessageLine("in", "新消息", 30)
-        self.assertEqual(memory.preview([line, duplicate]), [line])
-        self.assertEqual(memory.seen, set())
+        self.assertEqual(memory.preview([history, line, duplicate]), [line])
+        self.assertEqual(memory.seen, {message_key("历史消息")})
         self.assertEqual(memory.emitted, set())
-        self.assertEqual(memory.floor_y, 10)
-        self.assertEqual(memory.observe([line, duplicate]), [line])
-        self.assertEqual(memory.preview([line, duplicate]), [])
+        self.assertEqual(memory.last_keys, [message_key("历史消息")])
+        self.assertEqual(memory.observe([history, line, duplicate]), [line])
+        self.assertEqual(memory.preview([history, line, duplicate]), [])
 
     def test_image_preview_does_not_consume_new_images(self):
         memory = ConversationMemory()
-        memory.images_initialized = True
-        memory.image_floor_y = 10
+        history = ChatImage("in", 5, b"old-image")
+        memory.observe_images([history])
         image = ChatImage("in", 20, b"new-image")
         duplicate = ChatImage("in", 30, b"new-image")
-        self.assertEqual(memory.preview_images([image, duplicate]), [image])
-        self.assertEqual(memory.image_seen, set())
+        self.assertEqual(memory.preview_images([history, image, duplicate]), [image])
+        self.assertEqual(
+            memory.image_seen, {hashlib.sha1(b"old-image").hexdigest()})
         self.assertEqual(memory.image_emitted, set())
-        self.assertEqual(memory.image_floor_y, 10)
-        self.assertEqual(memory.observe_images([image, duplicate]), [image])
-        self.assertEqual(memory.preview_images([image, duplicate]), [])
+        self.assertEqual(memory.observe_images([history, image, duplicate]), [image])
+        self.assertEqual(memory.preview_images([history, image, duplicate]), [])
+
+    def test_memory_detects_new_message_pinned_to_same_bottom_position(self):
+        memory = ConversationMemory()
+        first = MessageLine("in", "第一条测试", 700)
+        memory.observe([first], allow_latest=True)
+        # 机器人回复贴底显示后，旧消息整体上移
+        memory.observe([MessageLine("in", "第一条测试", 640),
+                        MessageLine("out", "收到啦～", 700)])
+        fresh = memory.preview([MessageLine("in", "第一条测试", 640),
+                                MessageLine("out", "收到啦～", 700),
+                                MessageLine("in", "第二条测试", 700)])
+        self.assertEqual([line.text for line in fresh], ["第二条测试"])
+
+    def test_memory_detects_new_message_after_long_reply(self):
+        memory = ConversationMemory()
+        memory.observe([MessageLine("in", "第一条测试", 700)], allow_latest=True)
+        memory.observe([MessageLine("in", "第一条测试", 600),
+                        MessageLine("out", "这是一条很长的回复，会换行显示，占用了不少高度。", 700)])
+        fresh = memory.preview([MessageLine("in", "第一条测试", 600),
+                                MessageLine("out", "这是一条很长的回复，会换行显示，占用了不少高度。", 700),
+                                MessageLine("in", "第二条测试", 710)])
+        self.assertEqual([line.text for line in fresh], ["第二条测试"])
+
+    def test_memory_detects_consecutive_identical_incoming_messages(self):
+        memory = ConversationMemory()
+        first = MessageLine("in", "重复消息", 20)
+        memory.observe([first])
+        repeated = MessageLine("in", "重复消息", 30)
+        self.assertEqual(memory.preview([first, repeated]), [repeated])
+        self.assertEqual(memory.observe([first, repeated]), [repeated])
+        self.assertEqual(memory.preview([first, repeated]), [])
+
+    def test_image_memory_detects_consecutive_identical_incoming_images(self):
+        memory = ConversationMemory()
+        first = ChatImage("in", 20, b"same-image")
+        memory.observe_images([first])
+        repeated = ChatImage("in", 30, b"same-image")
+        self.assertEqual(memory.preview_images([first, repeated]), [repeated])
+        self.assertEqual(memory.observe_images([first, repeated]), [repeated])
+        self.assertEqual(memory.preview_images([first, repeated]), [])
+
+    def test_sent_text_matching_rejects_amount_correction(self):
+        memory = ConversationMemory()
+        memory.remember_sent_text("订单金额为100元，请确认")
+        self.assertTrue(memory.is_sent_text("订单金额为100元，请确认"))
+        self.assertFalse(memory.is_sent_text("订单金额为80元，请确认"))
+
+    def test_sent_text_matching_accepts_complete_reordered_fragments(self):
+        memory = ConversationMemory()
+        memory.remember_sent_text("第一段完整说明。第二段完整说明。")
+        self.assertTrue(memory.is_sent_text("第二段完整说明。 第一段完整说明。"))
+        self.assertFalse(memory.is_sent_text("第二段完整说明。 第一段不同内容。"))
+
+    def test_memory_detects_repeated_message_after_older_line_scrolls_off(self):
+        memory = ConversationMemory()
+        first = MessageLine("in", "甲", 10)
+        repeated = MessageLine("in", "A", 20)
+        memory.observe([first, repeated])
+        fresh = memory.preview([repeated, MessageLine("in", "A", 30)])
+        self.assertEqual([line.text for line in fresh], ["A"])
+
+    def test_memory_without_anchor_does_not_treat_unseen_history_as_new(self):
+        memory = ConversationMemory()
+        baseline = MessageLine("in", "已见消息", 10)
+        memory.observe([baseline])
+        unseen_history = MessageLine("in", "未见过的历史消息", 20)
+        self.assertEqual(memory.preview([unseen_history]), [])
+        self.assertEqual(memory.observe([unseen_history]), [])
+        self.assertEqual(memory.last_keys, [message_key("已见消息")])
+
+    def test_image_memory_without_anchor_does_not_treat_unseen_history_as_new(self):
+        memory = ConversationMemory()
+        baseline = ChatImage("in", 10, b"seen-image")
+        memory.observe_images([baseline])
+        unseen_history = ChatImage("in", 20, b"unseen-old-image")
+        self.assertEqual(memory.preview_images([unseen_history]), [])
+        self.assertEqual(memory.observe_images([unseen_history]), [])
+        self.assertEqual(
+            memory.last_image_keys, [hashlib.sha1(b"seen-image").hexdigest()])
+
+    def test_sent_text_match_expires_and_acknowledgement_releases_it(self):
+        memory = ConversationMemory()
+        with patch("nuochat.chat.time.monotonic", return_value=100.0):
+            memory.remember_sent_text("建议回复")
+            self.assertTrue(memory.is_sent_text("建议回复"))
+        memory.acknowledge_sent_texts(["建议回复"])
+        self.assertFalse(memory.is_sent_text("建议回复"))
+        with patch("nuochat.chat.time.monotonic", return_value=200.0):
+            memory.remember_sent_text("另一条回复")
+            self.assertTrue(memory.is_sent_text("另一条回复"))
+        with patch("nuochat.chat.time.monotonic", return_value=261.0):
+            self.assertFalse(memory.is_sent_text("另一条回复"))
+
+    def test_previously_visible_same_reply_is_not_pending_filtered(self):
+        memory = ConversationMemory()
+        memory.observe([MessageLine("out", "建议回复", 20)])
+        memory.remember_sent_text("建议回复")
+        self.assertFalse(memory.is_sent_text("建议回复"))
+
+    def test_sent_file_match_expires_and_acknowledgement_releases_it(self):
+        memory = ConversationMemory()
+        with patch("nuochat.chat.time.monotonic", return_value=100.0):
+            memory.remember_sent_file("demo.py")
+            self.assertTrue(memory.is_sent_file("demo.py"))
+        memory.acknowledge_sent_files(["demo.py"])
+        self.assertFalse(memory.is_sent_file("demo.py"))
+        with patch("nuochat.chat.time.monotonic", return_value=200.0):
+            memory.remember_sent_file("demo.py")
+            self.assertTrue(memory.is_sent_file("demo.py"))
+        with patch("nuochat.chat.time.monotonic", return_value=261.0):
+            self.assertFalse(memory.is_sent_file("demo.py"))
 
     def test_memory_unread_emits_latest_once(self):
         memory = ConversationMemory()

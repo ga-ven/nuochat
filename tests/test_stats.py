@@ -5,12 +5,13 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from nuochat.stats import ActivityRecord, ActivityStore
+from nuochat.stats import PENDING_STATUSES, ActivityRecord, ActivityStore
 
 
 class StatsTests(unittest.TestCase):
     def record(self, request_id, status="待审核", auto_send=False, tokens=120,
-               context_messages=0, recognized_text="", model_input=""):
+               context_messages=0, recognized_text="", model_input="",
+               visible_messages=0, context_limit=0, channel_trace=""):
         return ActivityRecord(
             request_id=request_id,
             timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -27,6 +28,9 @@ class StatsTests(unittest.TestCase):
             context_messages=context_messages,
             recognized_text=recognized_text,
             model_input=model_input,
+            visible_messages=visible_messages,
+            context_limit=context_limit,
+            channel_trace=channel_trace,
         )
 
     def test_records_persist_and_summary_tracks_workload(self):
@@ -64,12 +68,18 @@ class StatsTests(unittest.TestCase):
                 "one", context_messages=16,
                 recognized_text="[客户/用户] 客户问题",
                 model_input="[01] system\n规则\n\n[02] user\n客户问题",
+                visible_messages=6,
+                context_limit=16,
+                channel_trace="主用：失败（LLMError）\n备用：成功（backup-model）",
             ))
             loaded = ActivityStore(path)
             record = loaded.get("one")
             self.assertEqual(record.context_messages, 16)
+            self.assertEqual(record.visible_messages, 6)
+            self.assertEqual(record.context_limit, 16)
             self.assertIn("客户问题", record.recognized_text)
             self.assertIn("[02] user", record.model_input)
+            self.assertIn("备用：成功", record.channel_trace)
             self.assertIsNone(loaded.get("missing"))
 
     def test_content_summary_persists_without_storing_file_bytes(self):
@@ -84,6 +94,20 @@ class StatsTests(unittest.TestCase):
             self.assertIn(summary, payload)
             self.assertNotIn("base64", payload)
 
+    def test_artifact_summary_persists_and_uncertain_status_remains_pending(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stats.json"
+            store = ActivityStore(path)
+            store.add(replace(
+                self.record("file", status="发送状态不确定"),
+                delivery_type="file", artifact_summary="demo.py（7 B）",
+            ))
+            record = ActivityStore(path).get("file")
+            self.assertEqual(record.delivery_type, "file")
+            self.assertEqual(record.artifact_summary, "demo.py（7 B）")
+            self.assertIn(record.status, PENDING_STATUSES)
+            self.assertNotIn("1234567", path.read_text(encoding="utf-8"))
+
     def test_old_records_load_without_diagnostic_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "stats.json"
@@ -95,9 +119,14 @@ class StatsTests(unittest.TestCase):
             path.write_text(json.dumps(payload), encoding="utf-8")
             record = ActivityStore(path).get("old")
             self.assertEqual(record.context_messages, 0)
+            self.assertEqual(record.visible_messages, 0)
+            self.assertEqual(record.context_limit, 0)
             self.assertEqual(record.recognized_text, "")
             self.assertEqual(record.model_input, "")
             self.assertEqual(record.content_summary, "")
+            self.assertEqual(record.channel_trace, "")
+            self.assertEqual(record.delivery_type, "text")
+            self.assertEqual(record.artifact_summary, "")
 
     def test_generation_failure_is_not_counted_as_generated_reply(self):
         with tempfile.TemporaryDirectory() as directory:

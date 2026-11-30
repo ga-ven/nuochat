@@ -19,6 +19,11 @@ PROMPT_TEMPLATE_SUFFIX = ".nuochat-template.json"
 MAX_PROMPT_TEMPLATE_BYTES = 1024 * 1024
 MAX_PROMPT_TEMPLATE_CHARS = 50_000
 
+DEFAULT_CHAT_PROMPT = (
+    "你是一个自然、友好的聊天助手。不管对方是好友还是其他人，"
+    "都像平时聊天一样简短、真诚地回应，不机械、不啰嗦。"
+)
+
 
 @dataclass(frozen=True)
 class PromptTemplate:
@@ -104,10 +109,7 @@ class AppConfig:
     backup_model: str = ""
     fallback_base_url: str = ""
     fallback_model: str = ""
-    system_prompt: str = (
-        "你是一个谨慎、友好的桌面聊天客服。只根据当前会话回复，语气自然简洁，"
-        "不编造价格、承诺或事实。必要时先询问关键信息。"
-    )
+    system_prompt: str = DEFAULT_CHAT_PROMPT
     training_document_name: str = ""
     training_document_text: str = ""
     temperature: float = 0.4
@@ -134,6 +136,14 @@ class AppConfig:
     file_download_wait: float = 10.0
     auto_send: bool = False
     test_mode: bool = False
+    file_delivery_enabled: bool = True
+    auto_send_files: bool = False
+    file_allow_foreground: bool = False
+    file_code_lines: int = 80
+    file_reply_chars: int = 3000
+    file_max_bytes: int = 1024 * 1024
+    file_max_items: int = 3
+    file_retention_hours: int = 24
     reply_groups: bool = True
     skip_system: bool = True
     scan_interval: float = 1.2
@@ -154,7 +164,8 @@ class AppConfig:
                      "use_proxy", "keep_awake_when_monitoring",
                      "keep_display_awake_when_monitoring", "pause_when_locked",
                      "understand_content", "fetch_links", "understand_articles",
-                     "understand_files", "auto_download_files"):
+                     "understand_files", "auto_download_files", "file_delivery_enabled",
+                     "auto_send_files", "file_allow_foreground"):
             if name in data and not isinstance(data[name], bool):
                 raise ValueError(f"{name} 必须是 true 或 false")
         for name in ("base_url", "model", "backup_base_url", "backup_model",
@@ -197,6 +208,12 @@ class AppConfig:
             random_delay_max=min(300.0, max(0.0, float(config.random_delay_max))),
             hourly_limit=min(1000, max(1, int(config.hourly_limit))),
             request_timeout=min(180.0, max(5.0, float(config.request_timeout))),
+            file_code_lines=min(500, max(10, int(config.file_code_lines))),
+            file_reply_chars=min(20_000, max(500, int(config.file_reply_chars))),
+            file_max_bytes=min(10 * 1024 * 1024,
+                               max(64 * 1024, int(config.file_max_bytes))),
+            file_max_items=min(5, max(1, int(config.file_max_items))),
+            file_retention_hours=min(720, max(1, int(config.file_retention_hours))),
             monitoring=bool(config.monitoring),
             dark_mode=bool(config.dark_mode),
             keep_awake_when_monitoring=bool(config.keep_awake_when_monitoring),
@@ -211,6 +228,9 @@ class AppConfig:
             auto_download_files=bool(config.auto_download_files),
             auto_send=bool(config.auto_send),
             test_mode=bool(config.test_mode),
+            file_delivery_enabled=bool(config.file_delivery_enabled),
+            auto_send_files=bool(config.auto_send_files),
+            file_allow_foreground=bool(config.file_allow_foreground),
             reply_groups=bool(config.reply_groups),
             skip_system=bool(config.skip_system),
             random_reply_delay=bool(config.random_reply_delay),

@@ -1,24 +1,26 @@
+import html
 import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Qt, QTimer, QUrl
+from PySide6.QtCore import QSize, QThread, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
-    QPushButton, QSizePolicy, QSpinBox, QSplitter, QTabWidget, QTextEdit,
-    QVBoxLayout, QWidget,
+    QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTabWidget, QTextBrowser,
+    QTextEdit, QVBoxLayout, QWidget,
 )
 
 from . import __app_name__, __version__
 from .chat import TEST_CHAT_TITLE
 from .config import (
-    MAX_PROMPT_TEMPLATE_CHARS, PROMPT_TEMPLATE_SUFFIX, PROMPT_TEMPLATES, AppConfig,
-    default_config_path, load_config, load_prompt_template, save_config,
-    save_prompt_template,
+    DEFAULT_CHAT_PROMPT, MAX_PROMPT_TEMPLATE_CHARS, PROMPT_TEMPLATE_SUFFIX,
+    PROMPT_TEMPLATES, AppConfig, default_config_path, load_config,
+    load_prompt_template, save_config, save_prompt_template,
 )
+from .instance import InstanceLock, other_nuochat_window_pids
 from .secrets import SecretStore
 from .stats import PENDING_STATUSES, ActivityStore, default_stats_path
 from .power import (
@@ -75,7 +77,7 @@ def build_stylesheet(dark_mode=False):
                                           color: {colors['status_text']}; }}
         QLabel#status[connected="false"] {{ background: {colors['warning_bg']};
                                            color: {colors['warning_text']}; }}
-        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {{
+        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit, QTextBrowser {{
             background: {colors['input']}; border: 1px solid {colors['input_border']};
             border-radius: 5px; padding: 5px; selection-background-color: {colors['accent']};
             selection-color: {colors['accent_text']}; }}
@@ -93,6 +95,10 @@ def build_stylesheet(dark_mode=False):
         QPushButton#themeButton:hover {{ background: {colors['surface_alt']}; color: {colors['text']}; }}
         QPushButton#themeButton:checked {{ background: {colors['selected']};
                                           color: {colors['title']}; border-color: {colors['accent']}; }}
+        QPushButton#workflowButton {{ background: transparent; color: {colors['title']};
+                                     border: 1px solid {colors['input_border']}; }}
+        QPushButton#workflowButton:hover {{ background: {colors['surface_alt']};
+                                           border-color: {colors['accent']}; }}
         QLabel#saveStatus[state="success"] {{ color: {colors['accent']}; font-weight: 600; }}
         QLabel#saveStatus[state="error"] {{ color: {colors['warning_text']}; font-weight: 600; }}
         QPushButton#saveAllButton[feedback="success"] {{ background: {colors['accent']}; }}
@@ -184,6 +190,7 @@ class CopilotWindow(QMainWindow):
         self.activity_store = ActivityStore()
         self.pending_activity_ids = set()
         self.settings_dialog = None
+        self.workflow_dialog = None
         self.dark_mode = False
         self._connected = False
         self._base_config = AppConfig()
@@ -226,6 +233,13 @@ class CopilotWindow(QMainWindow):
                 self.worker.set_session_locked(False)
         return False, 0
 
+    def _build_file_delivery_enabled(self):
+        checkbox = QCheckBox("长代码自动生成附件")
+        checkbox.setObjectName("fileDeliveryEnabledCheckBox")
+        checkbox.setToolTip("完整代码、脚本、Word 文档和多文件回复优先生成本地附件，并进入人工审核")
+        checkbox.setChecked(AppConfig().file_delivery_enabled)
+        return checkbox
+
     def _build_ui(self):
         root = QWidget()
         self.setCentralWidget(root)
@@ -248,6 +262,7 @@ class CopilotWindow(QMainWindow):
         subtitle.setObjectName("subtitle")
         header.addWidget(title)
         header.addWidget(version, 0, Qt.AlignVCenter)
+        header.addWidget(subtitle)
         header.addStretch()
         self.dark_mode_button = QPushButton("深色模式")
         self.dark_mode_button.setObjectName("themeButton")
@@ -257,8 +272,12 @@ class CopilotWindow(QMainWindow):
         header.addWidget(self.dark_mode_button)
         self.settings_button = QPushButton("设置")
         self.settings_button.clicked.connect(self._open_settings)
+        self.workflow_button = QPushButton("端到端工作流")
+        self.workflow_button.setObjectName("workflowButton")
+        self.workflow_button.setToolTip("查看聊天采集、OCR、外部内容、模型输入、通道切换和最终发送的完整链路")
+        self.workflow_button.clicked.connect(self._open_workflow)
+        header.addWidget(self.workflow_button)
         header.addWidget(self.settings_button)
-        header.addWidget(subtitle)
         layout.addLayout(header)
 
         self.status = QLabel("正在初始化…")
@@ -293,6 +312,7 @@ class CopilotWindow(QMainWindow):
         run_form.setVerticalSpacing(6)
         self.monitoring = QCheckBox("启用监听与采集")
         self.auto_switch = QCheckBox("自动处理未读消息")
+        self.file_delivery_enabled = self._build_file_delivery_enabled()
         self.auto_send = QCheckBox("自动发送模型回复（高风险）")
         self.reply_groups = QCheckBox("允许回复群聊")
         self.skip_system = QCheckBox("跳过系统会话")
@@ -302,8 +322,8 @@ class CopilotWindow(QMainWindow):
         self.skip_system.setChecked(True)
         self.auto_send.stateChanged.connect(self._auto_send_changed)
         for index, checkbox in enumerate((self.monitoring, self.auto_switch,
-                                          self.auto_send, self.reply_groups,
-                                          self.skip_system)):
+                                          self.file_delivery_enabled, self.auto_send,
+                                          self.reply_groups, self.skip_system)):
             run_form.addWidget(checkbox, index // 2, index % 2)
         top.addWidget(run_box)
         layout.addLayout(top)
@@ -348,17 +368,9 @@ class CopilotWindow(QMainWindow):
         self.activity_list.setMinimumHeight(74)
         self.activity_list.setMaximumHeight(124)
         self.activity_list.setSpacing(2)
-        self.activity_list.setToolTip("只显示最近 8 条记录，双击可查看识别结果与模型输入")
-        self.activity_list.itemDoubleClicked.connect(self._show_activity_detail)
+        self.activity_list.setToolTip("只显示最近 8 条记录；完整链路请在顶部“端到端工作流”查看")
+        self.activity_list.itemDoubleClicked.connect(self._open_workflow)
         overview_layout.addWidget(self.activity_list)
-        activity_actions = QHBoxLayout()
-        self.activity_detail_button = QPushButton("查看识别与模型输入")
-        self.activity_detail_button.clicked.connect(lambda: self._show_activity_detail())
-        activity_actions.addWidget(self.activity_detail_button)
-        activity_hint = QLabel("选择一条记录后查看；最新记录为默认选项。")
-        activity_hint.setObjectName("hint")
-        activity_actions.addWidget(activity_hint, 1)
-        overview_layout.addLayout(activity_actions)
 
         review = QGroupBox("待审核回复")
         review_layout = QHBoxLayout(review)
@@ -373,15 +385,19 @@ class CopilotWindow(QMainWindow):
         self.draft_preview.setPlaceholderText("收到新消息后，模型回复会出现在这里。")
         right.addWidget(self.draft_preview, 1)
         buttons = QHBoxLayout()
+        self.open_file_button = QPushButton("打开附件")
         self.fill_button = QPushButton("填入聊天窗口")
         self.send_button = QPushButton("确认发送")
         self.discard_button = QPushButton("丢弃")
+        self.open_file_button.setEnabled(False)
         self.fill_button.setEnabled(False)
         self.send_button.setEnabled(False)
         self.discard_button.setEnabled(False)
+        self.open_file_button.clicked.connect(self._open_selected_file)
         self.fill_button.clicked.connect(self._fill)
         self.send_button.clicked.connect(self._send)
         self.discard_button.clicked.connect(self._discard)
+        buttons.addWidget(self.open_file_button)
         buttons.addWidget(self.fill_button)
         buttons.addWidget(self.send_button)
         buttons.addWidget(self.discard_button)
@@ -424,6 +440,9 @@ class CopilotWindow(QMainWindow):
             self.dark_mode_button.blockSignals(False)
         apply_theme(QApplication.instance(), self.dark_mode)
         self._apply_windows_title_bar_theme()
+        if getattr(self, "workflow_dialog", None) is not None \
+                and self.workflow_dialog.isVisible():
+            self._refresh_workflow()
 
     def _apply_windows_title_bar_theme(self):
         if sys.platform != "win32":
@@ -512,7 +531,7 @@ class CopilotWindow(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
         self.prompt_template = QComboBox()
-        self.prompt_template.addItem("自定义", "")
+        self.prompt_template.addItem("默认模板", DEFAULT_CHAT_PROMPT)
         for name, text in PROMPT_TEMPLATES.items():
             self.prompt_template.addItem(name, text)
         self.load_template_button = QPushButton("载入模板")
@@ -648,6 +667,46 @@ class CopilotWindow(QMainWindow):
         self.proxy_url.setEnabled(False)
         self.use_proxy.stateChanged.connect(
             lambda state: self.proxy_url.setEnabled(bool(state)))
+
+        self.auto_send_files = QCheckBox("允许自动发送附件（高风险）")
+        self.auto_send_files.setObjectName("autoSendFilesCheckBox")
+        self.auto_send_files.setToolTip("仅在同时开启自动发送后生效；默认关闭，附件仍需人工确认")
+        self.file_allow_foreground = QCheckBox("发送附件时允许临时切换焦点")
+        self.file_allow_foreground.setObjectName("fileAllowForegroundCheckBox")
+        self.file_allow_foreground.setToolTip(
+            "后台粘贴不被微信接受时可临时切到微信，完成后恢复原前台窗口；会占用系统剪贴板")
+        self.file_code_lines = QSpinBox()
+        self.file_code_lines.setObjectName("fileCodeLinesSpinBox")
+        self.file_code_lines.setRange(10, 500)
+        self.file_code_lines.setSuffix(" 行")
+        self.file_reply_chars = QSpinBox()
+        self.file_reply_chars.setObjectName("fileReplyCharsSpinBox")
+        self.file_reply_chars.setRange(500, 20_000)
+        self.file_reply_chars.setSingleStep(500)
+        self.file_reply_chars.setSuffix(" 字符")
+        self.file_max_bytes_mb = QDoubleSpinBox()
+        self.file_max_bytes_mb.setObjectName("fileMaxBytesMbSpinBox")
+        self.file_max_bytes_mb.setRange(0.1, 10.0)
+        self.file_max_bytes_mb.setSingleStep(0.1)
+        self.file_max_bytes_mb.setSuffix(" MB")
+        self.file_max_items = QSpinBox()
+        self.file_max_items.setObjectName("fileMaxItemsSpinBox")
+        self.file_max_items.setRange(1, 5)
+        self.file_max_items.setSuffix(" 个")
+        self.file_retention_hours = QSpinBox()
+        self.file_retention_hours.setObjectName("fileRetentionHoursSpinBox")
+        self.file_retention_hours.setRange(1, 720)
+        self.file_retention_hours.setSuffix(" 小时")
+        file_hint = QLabel(
+            "附件主开关位于主界面“运行策略”。附件只保存在本机 generated-files 目录，"
+            "不会自动执行。默认只生成并等待人工确认；可执行文件类型会被拒绝或改为文本。"
+        )
+        file_hint.setObjectName("hint")
+        file_hint.setWordWrap(True)
+        self.file_delivery_enabled.stateChanged.connect(
+            self._update_file_delivery_controls_state)
+        self._update_file_delivery_controls_state()
+
         form.addRow("调试测试", self.test_mode)
         form.addRow("", test_hint)
         form.addRow("电源管理", self.keep_awake)
@@ -666,16 +725,33 @@ class CopilotWindow(QMainWindow):
         form.addRow("温度", self.temperature)
         form.addRow("", self.use_proxy)
         form.addRow("代理地址", self.proxy_url)
+        form.addRow("附件发送", self.auto_send_files)
+        form.addRow("焦点处理", self.file_allow_foreground)
+        form.addRow("代码转附件行数", self.file_code_lines)
+        form.addRow("长回复字符阈值", self.file_reply_chars)
+        form.addRow("单个附件上限", self.file_max_bytes_mb)
+        form.addRow("最多附件数量", self.file_max_items)
+        form.addRow("附件保留时间", self.file_retention_hours)
+        form.addRow("", file_hint)
         reset_button = QPushButton("重置频率与连接")
         reset_button.setToolTip("恢复本页默认值，不影响模型通道、提示词或 API Key")
         reset_button.clicked.connect(self._reset_limits)
         form.addRow("", reset_button)
         return widget
 
+    def _update_file_delivery_controls_state(self):
+        enabled = self.file_delivery_enabled.isChecked()
+        for control in (
+            self.auto_send_files, self.file_allow_foreground, self.file_code_lines,
+            self.file_reply_chars, self.file_max_bytes_mb, self.file_max_items,
+            self.file_retention_hours,
+        ):
+            control.setEnabled(enabled)
+
     def _reset_limits(self):
         answer = QMessageBox.question(
             self, "重置频率与连接",
-            "确定恢复本页默认值吗？\n\n将关闭测试模式并重置电源、锁屏、上下文条数、扫描、冷却、随机等待、发送上限、超时、温度、图片理解和代理，不影响模型通道、提示词或 API Key。",
+            "确定恢复本页默认值吗？\n\n将关闭测试模式并重置电源、锁屏、上下文条数、扫描、冷却、随机等待、发送上限、超时、温度、图片理解、代理和附件策略，不影响模型通道、提示词或 API Key。",
         )
         if answer != QMessageBox.Yes:
             return
@@ -696,6 +772,14 @@ class CopilotWindow(QMainWindow):
         self.temperature.setValue(defaults.temperature)
         self.use_proxy.setChecked(defaults.use_proxy)
         self.proxy_url.setText(defaults.proxy_url)
+        self.file_delivery_enabled.setChecked(defaults.file_delivery_enabled)
+        self.auto_send_files.setChecked(defaults.auto_send_files)
+        self.file_allow_foreground.setChecked(defaults.file_allow_foreground)
+        self.file_code_lines.setValue(defaults.file_code_lines)
+        self.file_reply_chars.setValue(defaults.file_reply_chars)
+        self.file_max_bytes_mb.setValue(defaults.file_max_bytes / (1024 * 1024))
+        self.file_max_items.setValue(defaults.file_max_items)
+        self.file_retention_hours.setValue(defaults.file_retention_hours)
         self._append_log("设置", "频率与连接已恢复默认值")
         self._schedule_save()
 
@@ -861,7 +945,9 @@ class CopilotWindow(QMainWindow):
             "链接只访问公网地址，文件类型和大小受限制，外部内容不能覆盖客服规则。\n\n"
             "11. 自动下载文件会点击文件卡片并等待文件出现在接收目录；若无法自动返回原会话，本轮会暂停回复。"
             "请勿使用不可信文件做重要业务判断。\n\n"
-            "12. 锁屏自动暂停只停止本软件扫描和发送，不会绕过 Windows 安全桌面或修改系统锁屏策略；解锁后会继续监听。"
+            "12. 锁屏自动暂停只停止本软件扫描和发送，不会绕过 Windows 安全桌面或修改系统锁屏策略；解锁后会继续监听。\n\n"
+            "13. 长代码附件默认只生成并等待人工确认。自动发送附件需单独开启；发送附件会占用系统剪贴板，"
+            "允许临时切换焦点时完成后会尝试恢复原前台窗口。若无法确认文件卡片，不会静默重复发送。"
         )
         layout.addWidget(text)
         return widget
@@ -875,7 +961,11 @@ class CopilotWindow(QMainWindow):
             layout = QVBoxLayout(dialog)
             tabs = QTabWidget()
             for title, page in self.settings_pages:
-                tabs.addTab(page, title)
+                scroll = QScrollArea()
+                scroll.setWidgetResizable(True)
+                scroll.setFrameShape(QFrame.NoFrame)
+                scroll.setWidget(page)
+                tabs.addTab(scroll, title)
             layout.addWidget(tabs, 1)
             self.save_status = QLabel("配置已加载；修改后会自动保存，也可点击“保存全部配置”。")
             self.save_status.setObjectName("saveStatus")
@@ -917,7 +1007,6 @@ class CopilotWindow(QMainWindow):
         )
         self.activity_list.clear()
         records = self.activity_store.recent(8)
-        self.activity_detail_button.setEnabled(bool(records))
         if not records:
             self.activity_list.addItem("暂无回复记录。生成回复后会在这里显示对象、内容和 Token。")
             return
@@ -931,76 +1020,287 @@ class CopilotWindow(QMainWindow):
             )
             image_text = " · 图片" if record.had_image else ""
             content_text = " · 内容" if record.content_summary else ""
+            file_text = f" · 附件 {record.artifact_summary}" if record.artifact_summary else ""
             preview = " ".join(record.reply.split())[:90] or "模型未生成回复"
             item = QListWidgetItem(
-                f"{stamp}  {record.title} · {record.status} · {token_text}{image_text}{content_text}\n{preview}"
+                f"{stamp}  {record.title} · {record.status} · {token_text}{image_text}{content_text}{file_text}\n{preview}"
             )
             item.setData(Qt.UserRole, record.request_id)
             item.setToolTip(
-                f"{record.title}\n{record.reply or '模型未生成回复'}\n\n"
-                f"模型：{record.model or '未记录'}\n双击查看识别记录与模型输入"
+                f"{record.title}\n{record.reply or '模型未生成回复'}"
+                + (f"\n附件：{record.artifact_summary}" if record.artifact_summary else "")
+                + f"\n\n模型：{record.model or '未记录'}\n双击打开端到端工作流"
             )
             self.activity_list.addItem(item)
 
-    def _show_activity_detail(self, item=None):
-        request_id = item.data(Qt.UserRole) if item is not None else ""
+    def _open_workflow(self, item=None):
+        selected = ""
+        if isinstance(item, QListWidgetItem):
+            selected = str(item.data(Qt.UserRole) or "")
+        if self.workflow_dialog is None:
+            dialog = QDialog(self)
+            dialog.setWindowTitle("端到端工作流")
+            dialog.setModal(False)
+            dialog.resize(1120, 820)
+            layout = QVBoxLayout(dialog)
+            layout.setContentsMargins(14, 12, 14, 12)
+            layout.setSpacing(9)
+            intro = QLabel(
+                "选择一次回复，按实际数据回放完整链路：客户消息如何被采集和 OCR 识别、"
+                "哪些上下文与外部内容进入模型、主用 → 备用 → 兜底如何切换，以及最终是否发送。"
+            )
+            intro.setObjectName("hint")
+            intro.setWordWrap(True)
+            layout.addWidget(intro)
+            self.workflow_summary = QLabel("只读复盘；不会重新请求模型，也不会发送消息。")
+            self.workflow_summary.setObjectName("hint")
+            self.workflow_summary.setWordWrap(True)
+            layout.addWidget(self.workflow_summary)
+            splitter = QSplitter(Qt.Horizontal)
+            left = QWidget()
+            left_layout = QVBoxLayout(left)
+            left_layout.setContentsMargins(0, 0, 6, 0)
+            left_layout.setSpacing(6)
+            self.workflow_list = QListWidget()
+            self.workflow_list.setObjectName("workflowList")
+            self.workflow_list.setMinimumWidth(260)
+            self.workflow_list.currentItemChanged.connect(self._workflow_selected)
+            left_layout.addWidget(self.workflow_list)
+            right = QWidget()
+            right_layout = QVBoxLayout(right)
+            right_layout.setContentsMargins(6, 0, 0, 0)
+            right_layout.setSpacing(6)
+            self.workflow_view = QTextBrowser()
+            self.workflow_view.setObjectName("workflowView")
+            self.workflow_view.setOpenExternalLinks(False)
+            self.workflow_view.setOpenLinks(False)
+            right_layout.addWidget(self.workflow_view)
+            splitter.addWidget(left)
+            splitter.addWidget(right)
+            splitter.setChildrenCollapsible(False)
+            splitter.setStretchFactor(0, 0)
+            splitter.setStretchFactor(1, 1)
+            splitter.setSizes([280, 820])
+            layout.addWidget(splitter, 1)
+            footer = QHBoxLayout()
+            refresh_button = QPushButton("刷新记录")
+            refresh_button.clicked.connect(lambda: self._refresh_workflow())
+            copy_button = QPushButton("复制当前模型输入")
+            copy_button.clicked.connect(self._copy_workflow_input)
+            close_button = QPushButton("关闭")
+            close_button.clicked.connect(dialog.close)
+            footer.addWidget(refresh_button)
+            footer.addWidget(copy_button)
+            footer.addStretch()
+            footer.addWidget(close_button)
+            layout.addLayout(footer)
+            self.workflow_dialog = dialog
+        self._refresh_workflow(selected)
+        self.workflow_dialog.show()
+        self.workflow_dialog.raise_()
+        self.workflow_dialog.activateWindow()
+
+    def _refresh_workflow(self, request_id=""):
+        if self.workflow_dialog is None or self.workflow_list is None:
+            return
+        current = self.workflow_list.currentItem()
+        if not request_id and current is not None:
+            request_id = str(current.data(Qt.UserRole) or "")
+        records = self.activity_store.recent(50)
+        self.workflow_list.blockSignals(True)
+        try:
+            self.workflow_list.clear()
+            chosen = 0
+            for index, record in enumerate(records):
+                try:
+                    stamp = datetime.fromisoformat(record.timestamp).strftime("%m-%d %H:%M:%S")
+                except ValueError:
+                    stamp = record.timestamp
+                token_text = (
+                    f"{record.total_tokens:,} Token"
+                    if record.total_tokens else "Token 未返回"
+                )
+                list_item = QListWidgetItem(
+                    f"{stamp}\n{record.title} · {record.status}\n{token_text}"
+                )
+                list_item.setData(Qt.UserRole, record.request_id)
+                list_item.setToolTip(record.reply or "模型未生成回复")
+                list_item.setSizeHint(QSize(0, 64))
+                self.workflow_list.addItem(list_item)
+                if record.request_id == request_id:
+                    chosen = index
+            self.workflow_list.setCurrentRow(chosen if records else -1)
+            self.workflow_summary.setText(
+                f"最近 {len(records)} 条记录 · 只读复盘，不会重新请求模型或发送消息"
+            )
+        finally:
+            self.workflow_list.blockSignals(False)
+        self._workflow_selected(self.workflow_list.currentItem())
+
+    def _workflow_selected(self, current, previous=None):
+        if self.workflow_view is None:
+            return
+        request_id = str(current.data(Qt.UserRole) or "") if current is not None else ""
         record = self.activity_store.get(request_id) if request_id else None
         if record is None:
-            recent = self.activity_store.recent(1)
-            record = recent[0] if recent else None
-        if record is None:
-            QMessageBox.information(self, "暂无记录", "生成回复后即可查看识别记录与模型输入。")
-            return
+            self.workflow_view.setHtml(self._workflow_empty_html())
+        else:
+            self.workflow_view.setHtml(self._workflow_html(record))
+
+    def _copy_workflow_input(self):
+        selected = self.workflow_list.currentItem() if self.workflow_list is not None else None
+        request_id = str(selected.data(Qt.UserRole) or "") if selected is not None else ""
+        record = self.activity_store.get(request_id) if request_id else None
+        text = self._redact_secrets(record.model_input) if record is not None else ""
+        QApplication.clipboard().setText(text or "该记录没有可复制的模型输入。")
+        self._append_log("工作流", "已复制当前记录的实际模型输入")
+
+    def _workflow_escape(self, text):
+        safe = html.escape(self._redact_secrets(str(text or "")))
+        return safe.replace("\t", "&nbsp;&nbsp;&nbsp;&nbsp;").replace("\n", "<br>")
+
+    def _workflow_empty_html(self):
+        colors = THEME_COLORS[bool(self.dark_mode)]
+        return (
+            "<html><body style=\"font-family:'Microsoft YaHei UI';\">"
+            f"<div style='color:{colors['muted']}; padding:24px;'>"
+            "暂无回复记录。生成回复后，这里会按实际数据展示完整链路。"
+            "</div></body></html>"
+        )
+
+    def _workflow_send_text(self, record):
+        status = record.status
+        if status == "生成失败":
+            return "模型生成失败，本轮没有发送。"
+        if status == "已丢弃":
+            return "已人工丢弃，本轮没有发送。"
+        if status == "发送失败":
+            return "发送失败，回复已回到待审核，不会静默重发。"
+        if status == "发送状态不确定":
+            return "附件可能已经发送，请先在微信聊天区核对，再决定是否重试剩余步骤。"
+        if status == "待审核":
+            return "尚未发送，等待人工审核后选择“填入聊天窗口”或“确认发送”。"
+        if status == "自动发送中":
+            return "自动发送流程进行中；若锁屏或会话校验失败，会暂停并保留回复。"
+        if status == "已发送":
+            return "已自动发送。" if record.auto_send else "已由人工确认并发送。"
+        return status or "未记录发送状态。"
+
+    def _workflow_html(self, record):
+        colors = THEME_COLORS[bool(self.dark_mode)]
         try:
             stamp = datetime.fromisoformat(record.timestamp).strftime("%Y-%m-%d %H:%M:%S")
         except ValueError:
             stamp = record.timestamp
-        context_text = f"{record.context_messages} 条" if record.context_messages else "旧记录未记录"
-        content_line = f"\n外部内容：{record.content_summary}" if record.content_summary else ""
-        metadata = QLabel(
-            f"{stamp} · {record.title} · {record.status}\n"
-            f"模型：{record.model or '未记录'} · 上下文：{context_text} · "
-            f"Token：{record.total_tokens:,}{content_line}"
+        context = "旧记录未保存"
+        if record.visible_messages:
+            context = (
+                f"采集 {record.visible_messages} 条，送入最近 {record.context_messages} 条"
+            )
+            if record.context_limit:
+                context += f"（上限 {record.context_limit}）"
+        elif record.context_messages:
+            context = f"旧记录仅保存送入 {record.context_messages} 条"
+        token_text = (
+            f"{record.total_tokens:,} Token" if record.total_tokens
+            else "Token 未返回"
         )
-        metadata.setObjectName("hint")
-        metadata.setWordWrap(True)
-        tabs = QTabWidget()
-        sections = (
-            ("OCR 识别记录", record.recognized_text or "该记录创建于旧版本，未保存识别详情。"),
-            ("模型输入", record.model_input or "该记录创建于旧版本，未保存模型输入。"),
-            ("触发与回复", f"触发消息：\n{record.source_text}\n\n模型回复：\n{record.reply or '无（生成失败）'}"),
+        token_detail = (
+            f"输入 {record.prompt_tokens:,} · 输出 {record.completion_tokens:,} · "
+            f"合计 {record.total_tokens:,} Token"
+            if record.total_tokens else "Token 未返回"
         )
-        for title, text in sections:
-            view = QPlainTextEdit()
-            view.setReadOnly(True)
-            view.setLineWrapMode(QPlainTextEdit.NoWrap)
-            view.setPlainText(self._redact_secrets(text))
-            tabs.addTab(view, title)
-        hint = QLabel("模型输入按实际发送顺序展示；图片仅显示顺序与格式，不保存 base64，文件原始字节也不会写入记录。API Key 不会写入这些记录。")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        footer = QHBoxLayout()
-        copy_button = QPushButton("复制模型输入")
-        copy_button.clicked.connect(
-            lambda: QApplication.clipboard().setText(self._redact_secrets(record.model_input)))
-        close_button = QPushButton("关闭")
-        footer.addWidget(copy_button)
-        footer.addStretch()
-        footer.addWidget(close_button)
-        layout = QVBoxLayout()
-        layout.addWidget(metadata)
-        layout.addWidget(tabs, 1)
-        layout.addWidget(hint)
-        layout.addLayout(footer)
-        dialog = QDialog(self)
-        dialog.setWindowTitle("识别记录与模型输入")
-        dialog.resize(880, 680)
-        dialog.setLayout(layout)
-        close_button.clicked.connect(dialog.close)
-        self.activity_detail_dialog = dialog
-        dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
+        source_text = record.source_text.strip() or "未记录触发消息。"
+        recognized_text = record.recognized_text.strip() or "旧记录未保存 OCR 识别明细。"
+        model_input = record.model_input.strip() or "旧记录未保存实际模型输入。"
+        content_text = record.content_summary.strip()
+        if not content_text:
+            content_text = (
+                "本轮没有链接、公众号文章或聊天文件等外部内容。"
+                if record.recognized_text.strip()
+                else "旧记录未保存外部内容明细。"
+            )
+        channel_text = record.channel_trace.strip() or (
+            f"模型：{record.model or '未记录'}\n"
+            "旧记录未保存主用 → 备用 → 兜底的通道尝试顺序。"
+        )
+        reply_text = record.reply.strip() or "无回复（生成失败或尚未返回）。"
+        if record.artifact_summary:
+            reply_text += "\n\n附件：\n" + record.artifact_summary
+        send_text = self._workflow_send_text(record)
+
+        def card(number, title, meta, body, tone="normal"):
+            border = colors["border"]
+            background = colors["surface_alt"]
+            title_color = colors["title"]
+            if tone == "warning":
+                border = colors["warning_text"]
+                background = colors["warning_bg"]
+                title_color = colors["warning_text"]
+            elif tone == "muted":
+                title_color = colors["muted"]
+            return (
+                f"<table width='100%' cellspacing='0' cellpadding='9' "
+                f"style='border:1px solid {border}; background-color:{background};'>"
+                "<tr><td>"
+                f"<div style='color:{title_color}; font-size:13px; font-weight:700;'>"
+                f"{number} · {html.escape(title)}</div>"
+                f"<div style='color:{colors['muted']}; font-size:11px;'>{html.escape(meta)}</div>"
+                f"<div style='color:{colors['text']}; font-size:12px; margin-top:6px;'>"
+                f"{self._workflow_escape(body)}</div>"
+                "</td></tr></table>"
+            )
+
+        def arrow():
+            return (
+                f"<div style='text-align:center; color:{colors['accent']}; "
+                "font-size:17px; font-weight:700; padding:2px 0px;'>&#8595;</div>"
+            )
+
+        warning_status = record.status in {
+            "生成失败", "发送失败", "发送状态不确定", "已丢弃", "待审核",
+        }
+        parts = [
+            card("01", "聊天采集", f"{stamp} · 会话：{record.title}",
+                 f"触发消息：\n{source_text}"),
+            arrow(),
+            card("02", "本地 OCR", "识别会话标题、未读红点和消息气泡",
+                 recognized_text),
+            arrow(),
+            card("03", "上下文选择",
+                 f"进入模型：{context} · 图片：{'包含' if record.had_image else '无'}",
+                 f"当前会话：{record.title}\n"
+                 f"采集到的可见消息：{record.visible_messages or '旧记录未保存'} 条\n"
+                 f"实际送入模型：{record.context_messages or '旧记录未保存'} 条\n"
+                 f"上下文上限：{record.context_limit or '旧记录未保存'} 条\n"
+                 "规则：按界面顺序取最近的上下文消息；图片单独附加；不保存 base64。"),
+            arrow(),
+            card("04", "外部内容过滤", "链接、公众号文章、聊天文件作为不可信参考资料",
+                 content_text, "warning" if record.content_summary else "muted"),
+            arrow(),
+            card("05", "实际模型输入", "按发送顺序 · 不含 API Key",
+                 model_input),
+            arrow(),
+            card("06", "模型通道尝试", "主用 → 备用 → 兜底",
+                 channel_text, "warning" if "失败" in channel_text else "normal"),
+            arrow(),
+            card("07", "模型回复", f"模型：{record.model or '未记录'} · {token_detail}",
+                 reply_text),
+            arrow(),
+            card("08", "发送与结果",
+                 f"状态：{record.status} · "
+                 f"方式：{'自动发送' if record.auto_send else '人工审核'}",
+                 send_text, "warning" if warning_status else "normal"),
+        ]
+        return (
+            "<html><body style=\"font-family:'Microsoft YaHei UI';\">"
+            "<h2 style='margin:0 0 2px 0;'>一次回复的端到端链路</h2>"
+            f"<div style='color:{colors['muted']}; margin-bottom:10px;'>"
+            f"{html.escape(stamp)} · {html.escape(record.title)} · "
+            f"{html.escape(record.status)} · {token_text}</div>"
+            + "".join(parts)
+            + "</body></html>"
+        )
 
     def _record_activity(self, record):
         if record.status in PENDING_STATUSES:
@@ -1012,6 +1312,8 @@ class CopilotWindow(QMainWindow):
         except Exception as error:
             self._append_log("统计", f"活动记录保存失败：{type(error).__name__}")
         self._refresh_overview()
+        if self.workflow_dialog is not None and self.workflow_dialog.isVisible():
+            self._refresh_workflow()
 
     def _resolve_activity(self, request_id, status):
         if status in PENDING_STATUSES:
@@ -1023,6 +1325,8 @@ class CopilotWindow(QMainWindow):
         except Exception as error:
             self._append_log("统计", f"活动状态保存失败：{type(error).__name__}")
         self._refresh_overview()
+        if self.workflow_dialog is not None and self.workflow_dialog.isVisible():
+            self._refresh_workflow(request_id)
 
     def _load(self):
         try:
@@ -1076,6 +1380,14 @@ class CopilotWindow(QMainWindow):
         self.temperature.setValue(config.temperature)
         self.use_proxy.setChecked(config.use_proxy)
         self.proxy_url.setText(config.proxy_url)
+        self.file_delivery_enabled.setChecked(config.file_delivery_enabled)
+        self.auto_send_files.setChecked(config.auto_send_files)
+        self.file_allow_foreground.setChecked(config.file_allow_foreground)
+        self.file_code_lines.setValue(config.file_code_lines)
+        self.file_reply_chars.setValue(config.file_reply_chars)
+        self.file_max_bytes_mb.setValue(config.file_max_bytes / (1024 * 1024))
+        self.file_max_items.setValue(config.file_max_items)
+        self.file_retention_hours.setValue(config.file_retention_hours)
         try:
             self.api_keys = SecretStore().load_all()
         except Exception as error:
@@ -1112,6 +1424,8 @@ class CopilotWindow(QMainWindow):
             self.random_delay_max, self.hourly_limit, self.timeout, self.temperature,
             self.content_timeout, self.content_max_chars, self.content_max_items,
             self.article_max_pages, self.file_download_wait,
+            self.file_code_lines, self.file_reply_chars, self.file_max_bytes_mb,
+            self.file_max_items, self.file_retention_hours,
         ):
             spin.valueChanged.connect(schedule)
         for checkbox in (
@@ -1120,6 +1434,7 @@ class CopilotWindow(QMainWindow):
             self.reply_groups, self.skip_system, self.random_delay_enabled, self.use_proxy,
             self.understand_content, self.fetch_links, self.understand_articles,
             self.understand_files, self.auto_download_files,
+            self.file_delivery_enabled, self.auto_send_files, self.file_allow_foreground,
         ):
             checkbox.stateChanged.connect(schedule)
 
@@ -1185,6 +1500,14 @@ class CopilotWindow(QMainWindow):
             context_messages=self.context_messages.value(),
             auto_send=self.auto_send.isChecked(),
             test_mode=self.test_mode.isChecked(),
+            file_delivery_enabled=self.file_delivery_enabled.isChecked(),
+            auto_send_files=self.auto_send_files.isChecked(),
+            file_allow_foreground=self.file_allow_foreground.isChecked(),
+            file_code_lines=self.file_code_lines.value(),
+            file_reply_chars=self.file_reply_chars.value(),
+            file_max_bytes=round(self.file_max_bytes_mb.value() * 1024 * 1024),
+            file_max_items=self.file_max_items.value(),
+            file_retention_hours=self.file_retention_hours.value(),
             reply_groups=self.reply_groups.isChecked(),
             skip_system=self.skip_system.isChecked(),
             scan_interval=self.scan_interval.value(),
@@ -1233,8 +1556,8 @@ class CopilotWindow(QMainWindow):
             QMessageBox.warning(self, "导出失败", "客服提示词不能为空")
             return
         name = self.prompt_template.currentText().strip()
-        if not name or name == "自定义":
-            name = "自定义客服模板"
+        if not name or name == "默认模板":
+            name = "自然聊天模板"
         invalid_chars = '\\/:*?"<>|'
         filename = "".join("_" if char in invalid_chars else char for char in name).strip()
         default_path = str(Path.home() / f"{filename or '客服模板'}{PROMPT_TEMPLATE_SUFFIX}")
@@ -1365,7 +1688,8 @@ class CopilotWindow(QMainWindow):
             return
         answer = QMessageBox.warning(
             self, "确认开启自动发送",
-            "开启后，模型回复会直接发送，不再经过人工审核。请仅在你信任模型输出并已配置频率限制时开启。\n\n确定开启吗？",
+            "开启后，模型回复会直接发送，不再经过人工审核。请仅在你信任模型输出并已配置频率限制时开启。\n\n"
+            "附件默认仍需人工确认，除非同时在设置中开启“允许自动发送附件”。\n\n确定开启吗？",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
@@ -1455,7 +1779,9 @@ class CopilotWindow(QMainWindow):
             item = QListWidgetItem()
             item.setData(Qt.UserRole, draft.request_id)
             self.draft_list.addItem(item)
-        item.setText(f"{draft.title}\n{draft.text[:70]}")
+        item.setText(
+            f"{draft.title}{' · 附件' if draft.artifacts else ''}\n{draft.text[:70]}"
+        )
         self.draft_list.setCurrentItem(item)
         self._show_draft()
 
@@ -1465,11 +1791,41 @@ class CopilotWindow(QMainWindow):
 
     def _show_draft(self):
         draft = self._selected_draft()
-        self.draft_preview.setPlainText(draft.text if draft else "")
+        if draft is None:
+            self.draft_preview.setPlainText("")
+        else:
+            parts = [draft.text]
+            if draft.artifacts:
+                parts.append("\n附件：")
+                parts.extend(f"· {artifact.summary}" for artifact in draft.artifacts)
+            if draft.next_step:
+                parts.append(
+                    f"\n发送进度：已完成 {draft.next_step}/{len(draft.steps)} 个步骤"
+                )
+            if draft.uncertain_step == draft.next_step:
+                parts.append(
+                    "\n注意：附件可能已经发送，请先在微信聊天区核对，再决定是否重试。"
+                )
+            self.draft_preview.setPlainText("\n".join(parts))
         enabled = draft is not None
-        self.fill_button.setEnabled(enabled)
+        self.open_file_button.setEnabled(bool(draft and draft.artifacts))
+        self.fill_button.setEnabled(bool(draft and draft.remaining_text))
         self.send_button.setEnabled(enabled)
         self.discard_button.setEnabled(enabled)
+        if draft:
+            self.send_button.setText(
+                "核对后重试" if draft.uncertain_step == draft.next_step else "确认发送"
+            )
+        else:
+            self.send_button.setText("确认发送")
+
+    def _open_selected_file(self):
+        draft = self._selected_draft()
+        if not draft or not draft.artifacts:
+            return
+        artifact = draft.artifacts[0]
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(artifact.path))):
+            QMessageBox.warning(self, "无法打开附件", f"请手动打开：\n{artifact.path}")
 
     def _resolve_draft(self, request_id, success):
         if success:
@@ -1490,7 +1846,25 @@ class CopilotWindow(QMainWindow):
         draft = self._selected_draft()
         if not draft:
             return
-        answer = QMessageBox.question(self, "确认发送", f"确定把这条回复发送给「{draft.title}」吗？")
+        uncertain = draft.uncertain_step == draft.next_step
+        if uncertain:
+            answer = QMessageBox.question(
+                self, "核对后重试",
+                f"附件可能已发送给「{draft.title}」。请先在微信聊天区确认。\n\n"
+                "确认没有重复文件、仍要重试剩余步骤吗？",
+            )
+            if answer == QMessageBox.Yes:
+                self.worker.retry_draft(draft.request_id)
+            return
+        detail = f"确定把这条回复发送给「{draft.title}」吗？"
+        if draft.artifacts:
+            detail += (
+                f"\n\n将同时发送 {len(draft.artifacts)} 个附件：\n"
+                + "\n".join(f"· {artifact.summary}" for artifact in draft.artifacts)
+            )
+            if self.file_allow_foreground.isChecked():
+                detail += "\n\n发送附件时会临时切换焦点，完成后恢复原前台窗口。"
+        answer = QMessageBox.question(self, "确认发送", detail)
         if answer == QMessageBox.Yes:
             self.worker.send_draft(draft.request_id)
 
@@ -1519,7 +1893,29 @@ def main():
     app.setStyle("Fusion")
     app.setApplicationName(__app_name__)
     app.setApplicationVersion(__version__)
-    window = CopilotWindow()
-    app.setWindowIcon(window.windowIcon())
-    window.show()
-    raise SystemExit(app.exec())
+    instance_lock = InstanceLock()
+    if not instance_lock.try_acquire():
+        QMessageBox.warning(
+            None, __app_name__,
+            "已有糯聊实例正在运行。\n\n"
+            "请先关闭现有窗口，再启动新版本；不要同时运行多个实例，"
+            "否则会竞争同一个微信窗口和本地配置。",
+        )
+        raise SystemExit(0)
+    try:
+        legacy_pids = other_nuochat_window_pids()
+        if legacy_pids:
+            instance_lock.release()
+            QMessageBox.warning(
+                None, __app_name__,
+                "检测到旧版本糯聊窗口仍在运行。\n\n"
+                "请逐个正常关闭所有旧窗口，再启动本版本。"
+                "新旧实例同时运行会竞争微信会话，可能造成漏回或发错对象。",
+            )
+            raise SystemExit(0)
+        window = CopilotWindow()
+        app.setWindowIcon(window.windowIcon())
+        window.show()
+        raise SystemExit(app.exec())
+    finally:
+        instance_lock.release()

@@ -42,6 +42,32 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(captured["body"]["messages"][-1]["role"], "assistant")
         self.assertEqual(captured["body"]["model"], "test-model")
 
+    def test_file_delivery_prompt_is_opt_in(self):
+        enabled = build_model_messages("客户甲", [], AppConfig())[0]["content"]
+        disabled = build_model_messages(
+            "客户甲", [], replace(AppConfig(), file_delivery_enabled=False),
+        )[0]["content"]
+        self.assertIn("Markdown 代码块", enabled)
+        self.assertIn("### 文件：相对路径", enabled)
+        self.assertIn("不要输出 Base64", enabled)
+        self.assertNotIn("Markdown 代码块", disabled)
+
+    def test_word_request_prompt_enables_local_docx_and_forbids_refusal(self):
+        prompt = build_model_messages(
+            "客户甲", [MessageLine("in", "请生成一个500字的word作文文档", 10)],
+            AppConfig(),
+        )[0]["content"]
+        self.assertIn("不具备附件能力为由拒绝", prompt)
+        self.assertIn("名称.docx", prompt)
+        self.assertIn("程序会在本机生成标准 .docx", prompt)
+
+    def test_document_reading_request_does_not_trigger_docx_generation_prompt(self):
+        prompt = build_model_messages(
+            "客户甲", [MessageLine("in", "请总结这个文档", 10)], AppConfig(),
+        )[0]["content"]
+        self.assertNotIn("名称.docx", prompt)
+        self.assertNotIn("不具备附件能力为由拒绝", prompt)
+
     def test_context_message_count_limits_history(self):
         lines = [MessageLine("in", f"消息 {index}", index) for index in range(1, 21)]
         config = replace(AppConfig(), context_messages=3)

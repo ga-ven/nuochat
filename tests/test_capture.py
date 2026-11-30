@@ -6,13 +6,21 @@ import numpy as np
 
 from nuochat import automation
 from nuochat.capture import (
-    _PER_MONITOR_AWARE_V2, find_unread_rows, locate_chat_area, per_monitor_dpi,
+    _PER_MONITOR_AWARE_V2, _rgb_frame, find_unread_rows, locate_chat_area,
+    per_monitor_dpi, wait_for_changed_frame, wait_for_frame,
 )
 from nuochat.models import ChatArea, WeChatInstance
 from nuochat.ocr import WeChatOCR
 
 
 class CaptureTests(unittest.TestCase):
+    def test_wgc_frame_keeps_physical_resolution_and_rgb_order(self):
+        bgr = np.array([[[10, 20, 30, 255], [40, 50, 60, 255]]], dtype=np.uint8)
+        rgb = _rgb_frame(bgr)
+        self.assertEqual(rgb.shape, (1, 2, 3))
+        self.assertEqual(rgb[0, 0].tolist(), [30, 20, 10])
+        self.assertEqual(rgb[0, 1].tolist(), [60, 50, 40])
+
     def test_instance_identity(self):
         first = WeChatInstance(1, 100, 200, 1000, 700)
         second = WeChatInstance(2, 100, 201, 1000, 700)
@@ -22,20 +30,73 @@ class CaptureTests(unittest.TestCase):
     def test_unread_components(self):
         frame = np.full((700, 1000, 3), 30, dtype=np.uint8)
         cv2.circle(frame, (260, 220), 9, (240, 45, 50), -1)
+        cv2.circle(frame, (260, 460), 9, (240, 45, 50), -1)
         cv2.circle(frame, (90, 460), 7, (240, 45, 50), -1)
         cv2.circle(frame, (600, 220), 30, (240, 45, 50), -1)
         rows = find_unread_rows(frame, 300)
+        self.assertEqual(len(rows), 2)
         self.assertTrue(any(abs(row - 220) <= 2 for row in rows))
         self.assertTrue(any(abs(row - 460) <= 2 for row in rows))
-        self.assertFalse(any(abs(row - 220) <= 2 and row != 220 for row in rows))
 
     def test_unread_components_at_narrow_window_scale(self):
         frame = np.full((647, 894, 3), 250, dtype=np.uint8)
-        cv2.rectangle(frame, (193, 271), (207, 284), (240, 45, 50), -1)
+        cv2.rectangle(frame, (500, 271), (514, 285), (240, 45, 50), -1)
         cv2.rectangle(frame, (148, 551), (189, 563), (240, 45, 50), -1)
         rows = find_unread_rows(frame, 537)
         self.assertIn(278, rows)
         self.assertNotIn(557, rows)
+
+    def test_unread_muted_group_gray_dot_in_light_theme(self):
+        frame = np.full((647, 894, 3), 250, dtype=np.uint8)
+        cv2.circle(frame, (500, 551), 6, (170, 170, 170), -1)
+        self.assertTrue(any(abs(row - 551) <= 2 for row in find_unread_rows(frame, 537)))
+
+    def test_unread_muted_group_gray_dot_in_dark_theme(self):
+        frame = np.full((647, 894, 3), 30, dtype=np.uint8)
+        cv2.circle(frame, (500, 551), 6, (180, 180, 180), -1)
+        self.assertTrue(any(abs(row - 551) <= 2 for row in find_unread_rows(frame, 537)))
+
+    def test_unread_ignores_gray_avatar_detail_beside_real_muted_badge(self):
+        frame = np.full((647, 894, 3), 250, dtype=np.uint8)
+        cv2.circle(frame, (170, 500), 6, (170, 170, 170), -1)
+        cv2.circle(frame, (500, 551), 6, (170, 170, 170), -1)
+        rows = find_unread_rows(frame, 537)
+        self.assertFalse(any(abs(row - 500) <= 2 for row in rows))
+        self.assertTrue(any(abs(row - 551) <= 2 for row in rows))
+
+    def test_unread_ignores_non_circular_gray_avatar_detail(self):
+        frame = np.full((647, 894, 3), 250, dtype=np.uint8)
+        cv2.rectangle(frame, (154, 545), (160, 555), (170, 170, 170), -1)
+        self.assertNotIn(550, find_unread_rows(frame, 537))
+
+    def test_unread_ignores_elongated_red_avatar_detail(self):
+        frame = np.full((647, 894, 3), 250, dtype=np.uint8)
+        cv2.rectangle(frame, (129, 316), (141, 340), (240, 45, 50), -1)
+        self.assertNotIn(328, find_unread_rows(frame, 537))
+
+    def test_unread_empty_frames_fail_closed(self):
+        self.assertEqual(find_unread_rows(np.empty((0, 100, 3), dtype=np.uint8), 300), [])
+        self.assertEqual(find_unread_rows(np.empty((100, 0, 3), dtype=np.uint8), 300), [])
+
+    def test_unread_right_badge_scan_scales_with_dpi(self):
+        frame = np.full((700, 1200, 3), 30, dtype=np.uint8)
+        cv2.circle(frame, (750, 220), 12, (240, 45, 50), -1)
+        self.assertTrue(any(abs(row - 220) <= 2 for row in find_unread_rows(frame, 1000)))
+
+    def test_unread_deduplication_scales_with_window(self):
+        frame = np.full((647, 894, 3), 250, dtype=np.uint8)
+        cv2.rectangle(frame, (500, 545), (505, 550), (240, 45, 50), -1)
+        cv2.rectangle(frame, (500, 553), (505, 558), (240, 45, 50), -1)
+        self.assertEqual(len(find_unread_rows(frame, 537)), 1)
+
+    def test_narrow_window_chat_geometry_ignores_search_header(self):
+        frame = np.full((647, 894, 3), 250, dtype=np.uint8)
+        frame[:, :537] = 238
+        frame[64:129, 140:451] = 250
+        area = locate_chat_area(frame)
+        self.assertIsNotNone(area)
+        self.assertEqual(area.x0, 537)
+        self.assertEqual(area.x1, 894)
 
     def test_chat_geometry(self):
         frame = np.full((700, 1000, 3), 30, dtype=np.uint8)
@@ -105,6 +166,60 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(area.x0, 300)
         self.assertGreaterEqual(area.x1, 1490)
 
+    def test_chat_geometry_keeps_left_edge_when_media_fills_center(self):
+        frame = np.full((1132, 1564, 3), 220, dtype=np.uint8)
+        frame[:, 117:537] = 238
+        frame[56:1086, 537:1545] = 250
+        # 标题栏右侧和聊天区中段的大图片都会干扰局部背景占比。
+        frame[56:250, 660:856] = 255
+        frame[350:820, 552:903] = 100
+        frame[868:870, 537:1545] = 230
+        area = locate_chat_area(frame)
+        self.assertIsNotNone(area)
+        self.assertEqual(area.x0, 537)
+        self.assertEqual(area.x1, 1545)
+        self.assertEqual(area.y_in, 868)
+
+    def test_minimized_window_capture_does_not_restore_window(self):
+        with patch("nuochat.capture.u32") as user32, \
+                patch("nuochat.capture.grab") as grab, \
+                patch("nuochat.capture.time.sleep") as sleep:
+            user32.IsIconic.return_value = True
+            self.assertEqual(wait_for_frame(0x1234), (None, None))
+
+        grab.assert_not_called()
+        sleep.assert_not_called()
+        user32.ShowWindow.assert_not_called()
+        user32.SetWindowPos.assert_not_called()
+
+    def test_changed_frame_waits_past_cached_frame(self):
+        previous = np.zeros((20, 30, 3), dtype=np.uint8)
+        cached = previous.copy()
+        changed = np.full((20, 30, 3), 255, dtype=np.uint8)
+        rect = (0, 0, 30, 20)
+        with patch("nuochat.capture.u32") as user32, \
+                patch("nuochat.capture.grab") as grab, \
+                patch("nuochat.capture.time.sleep") as sleep:
+            user32.IsIconic.return_value = False
+            grab.side_effect = [(cached, rect), (cached, rect), (changed, rect)]
+            frame, actual_rect = wait_for_changed_frame(0x1234, previous)
+        self.assertIs(frame, changed)
+        self.assertEqual(actual_rect, rect)
+        self.assertEqual(grab.call_count, 3)
+        sleep.assert_called()
+
+    def test_title_ignores_unrelated_header_controls_on_same_line(self):
+        frame = np.full((200, 1000, 3), 250, dtype=np.uint8)
+        area = Mock(y_top=120, x0=300, x1=900)
+        title_box = [[30, 60], [110, 60], [110, 90], [30, 90]]
+        control_box = [[420, 62], [580, 62], [580, 92], [420, 92]]
+        ocr = WeChatOCR.__new__(WeChatOCR)
+        ocr.reader = Mock(return_value=([
+            (title_box, "Gaven", 0.98),
+            (control_box, "更多设置", 0.90),
+        ], None))
+        self.assertEqual(ocr.title(frame, area), "Gaven")
+
     def test_black_or_login_frame_is_rejected(self):
         self.assertIsNone(locate_chat_area(np.zeros((700, 1000, 3), dtype=np.uint8)))
 
@@ -115,6 +230,50 @@ class CaptureTests(unittest.TestCase):
         ocr.reader = Mock(return_value=([(box, "客户甲", 0.9)], None))
         self.assertEqual(ocr.rows(frame, 300, centers=[200]), [(200.0, "客户甲")])
 
+    def test_targeted_rows_include_first_conversation_title(self):
+        frame = np.full((1132, 1564, 3), 250, dtype=np.uint8)
+        ocr = WeChatOCR.__new__(WeChatOCR)
+
+        def read_crop(image, use_cls=False):
+            # 第一行标题位于窗口上部 15% 左右，旧裁剪起点会把它排除。
+            if image.shape[0] < 70:
+                return [], None
+            box = [[10, 30], [320, 30], [320, 46], [10, 46]]
+            return [(box, "文件传输助手昨天13:54", 0.95)], None
+
+        ocr.reader = Mock(side_effect=read_crop)
+        rows = ocr.rows(frame, 537, centers=[163])
+        self.assertEqual(rows, [(155.0, "文件传输助手昨天13:54")])
+
+    def test_targeted_rows_separate_title_from_count_timestamp_and_preview(self):
+        frame = np.full((700, 1000, 3), 250, dtype=np.uint8)
+        ocr = WeChatOCR.__new__(WeChatOCR)
+        title_box = [[10, 10], [110, 10], [110, 26], [10, 26]]
+        count_box = [[420, 10], [450, 10], [450, 26], [420, 26]]
+        time_box = [[500, 10], [580, 10], [580, 26], [500, 26]]
+        preview_box = [[10, 30], [200, 30], [200, 46], [10, 46]]
+        ocr.reader = Mock(return_value=([
+            (time_box, "昨天17:27", 0.95),
+            (count_box, "99+", 0.95),
+            (preview_box, "最新消息预览", 0.95),
+            (title_box, "项目群（4）", 0.95),
+        ], None))
+        self.assertEqual(
+            ocr.rows(frame, 600, centers=[200]),
+            [(140 + 10 / 1.5, "项目群（4）"), (160.0, "最新消息预览")],
+        )
+
+    def test_targeted_rows_preserve_ascii_word_spaces(self):
+        frame = np.full((700, 1000, 3), 250, dtype=np.uint8)
+        ocr = WeChatOCR.__new__(WeChatOCR)
+        first_box = [[10, 10], [50, 10], [50, 26], [10, 26]]
+        second_box = [[60, 10], [110, 10], [110, 26], [60, 26]]
+        ocr.reader = Mock(return_value=([
+            (second_box, "breath", 0.95),
+            (first_box, "deep", 0.95),
+        ], None))
+        self.assertEqual(ocr.rows(frame, 600, centers=[200]), [(140 + 10 / 1.5, "deep breath")])
+
     def test_title_uses_header_and_preserves_spaces(self):
         frame = np.full((200, 1000, 3), 250, dtype=np.uint8)
         area = Mock(y_top=120, x0=300, x1=900)
@@ -122,6 +281,35 @@ class CaptureTests(unittest.TestCase):
         ocr = WeChatOCR.__new__(WeChatOCR)
         ocr.reader = Mock(return_value=([(box, "deep breath", 0.95)], None))
         self.assertEqual(ocr.title(frame, area), "deep breath")
+
+    def test_title_preserves_space_between_split_ascii_words(self):
+        frame = np.full((200, 1000, 3), 250, dtype=np.uint8)
+        area = Mock(y_top=120, x0=300, x1=900)
+        first_box = [[30, 60], [80, 60], [80, 90], [30, 90]]
+        second_box = [[90, 60], [160, 60], [160, 90], [90, 90]]
+        ocr = WeChatOCR.__new__(WeChatOCR)
+        ocr.reader = Mock(return_value=([
+            (second_box, "breath", 0.95),
+            (first_box, "deep", 0.95),
+        ], None))
+        self.assertEqual(ocr.title(frame, area), "deep breath")
+
+    def test_centered_file_name_keeps_and_reads_small_size_label(self):
+        frame = np.full((400, 600, 3), 235, dtype=np.uint8)
+        area = ChatArea(40, 50, 580, 370, (235, 235, 235), 40)
+        ocr = WeChatOCR.__new__(WeChatOCR)
+        filename_box = [[170, 60], [310, 60], [310, 80], [170, 80]]
+        size_box = [[20, 30], [80, 30], [80, 45], [20, 45]]
+        ocr.reader = Mock(side_effect=[
+            ([(filename_box, "report.pdf", 0.99)], None),
+            ([(size_box, "12.5K", 0.92)], None),
+        ])
+
+        lines = ocr.messages(frame, area, short_text=True)
+
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].kind, "in")
+        self.assertEqual(lines[0].text, "report.pdf 12.5K")
 
     def test_image_messages_are_extracted_without_writing_files(self):
         frame = np.full((400, 600, 3), 235, dtype=np.uint8)
