@@ -19,6 +19,7 @@ _SIZE_TEXT = re.compile(
     r"\d+(?:\.\d+)?\s*(?:KB|K|MB|M|GB|G|B|字节)(?=$|\s|[，。；！？、）】》])",
     re.IGNORECASE,
 )
+_VIDEO_TEXT = re.compile(r"(?:\[|【)?\s*视频\s*(?:\]|】)?|video", re.IGNORECASE)
 
 
 def _region(crop):
@@ -78,6 +79,69 @@ def _message_kind(crop, bounds, width):
     return "in" if bounds[0] < width * 0.45 else "out"
 
 
+def _page_background_gray(crop):
+    sample = cv2.cvtColor(crop[::8, ::8], cv2.COLOR_RGB2GRAY)
+    values, counts = np.unique(sample, return_counts=True)
+    return float(values[counts.argmax()])
+
+
+def _is_gray_sender_text(crop, bounds):
+    left, top, right, bottom = (int(value) for value in bounds)
+    left, top = max(0, left), max(0, top)
+    right = min(crop.shape[1], right)
+    bottom = min(crop.shape[0], bottom)
+    if right <= left or bottom <= top:
+        return False
+    gray = cv2.cvtColor(crop[top:bottom, left:right], cv2.COLOR_RGB2GRAY)
+    if float(gray.mean()) > 125:
+        ink = gray[gray < 215]
+    else:
+        # 深色主题：昵称直接写在页面底色上，消息文字则被一圈略亮的
+        # 气泡底色包住（微信里只差十几级灰）；先看外圈是否比页面亮。
+        page = _page_background_gray(crop)
+        pad = 3
+        ring_top, ring_bottom = max(0, top - pad), min(crop.shape[0], bottom + pad)
+        ring_left, ring_right = max(0, left - pad), min(crop.shape[1], right + pad)
+        ring = cv2.cvtColor(
+            crop[ring_top:ring_bottom, ring_left:ring_right], cv2.COLOR_RGB2GRAY,
+        )
+        inner = np.ones(ring.shape, dtype=bool)
+        inner[top - ring_top:bottom - ring_top, left - ring_left:right - ring_left] = False
+        around = ring[inner]
+        if around.size and float(np.median(around)) - page > 12:
+            return False
+        ink = gray[gray > 55]
+    return ink.size >= 3 and 70 <= float(ink.mean()) <= 210
+
+
+def _find_group_sender(crop, first_bubble, candidates, median_height, used):
+    top, left = first_bubble[2], first_bubble[1]
+    bubble_width = first_bubble[3] - first_bubble[1]
+    choices = []
+    for index, candidate in enumerate(candidates):
+        if index in used or candidate[4] > top + 2:
+            continue
+        gap = top - candidate[4]
+        if gap < 1 or gap > max(30, median_height * 2.0):
+            continue
+        if (candidate[1] < left - max(24, bubble_width * 0.35)
+                or candidate[1] > left + max(30, bubble_width * 0.45)):
+            continue
+        if candidate[3] < left - max(12, bubble_width * 0.10):
+            continue
+        if candidate[4] - candidate[2] > median_height * 1.15:
+            continue
+        gray = _is_gray_sender_text(crop, candidate[1:5])
+        choices.append((
+            (0 if gray else 1, gap, abs(candidate[1] - left)), index, candidate,
+        ))
+    if not choices:
+        return None
+    _, index, candidate = min(choices, key=lambda item: item[0])
+    used.add(index)
+    return candidate
+
+
 def _texts(reader, crop):
     result, _ = reader(_region(crop), use_cls=False)
     texts = []
@@ -99,7 +163,14 @@ def _by_line(crops, padding=0):
 
 
 def _text_boxes(reader, crop):
-    result, _ = reader(_region(crop), use_cls=False)
+    crop = crop.astype(np.uint8)
+    scale = 2 if crop.shape[0] <= 60 else 1
+    if scale != 1:
+        crop = cv2.resize(crop, None, fx=scale, fy=scale,
+                          interpolation=cv2.INTER_CUBIC)
+    # 选中行同时包含绿色高亮和深色列表背景，全局反色阈值会吞掉文字。
+    prepared = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    result, _ = reader(prepared, use_cls=False)
     boxes = []
     for box, text, score in result or []:
         bounds = _bounds(box)
@@ -148,15 +219,17 @@ def _join_cluster(cluster):
     return "".join(parts)
 
 
-def _encode_image(crop):
+def _encode_image(crop, media_type="image"):
     height, width = crop.shape[:2]
-    scale = min(1.0, 1024 / max(height, width))
+    maximum_side = 768 if media_type == "video" else 1024
+    quality = 72 if media_type == "video" else 85
+    scale = min(1.0, maximum_side / max(height, width))
     if scale < 1.0:
         crop = cv2.resize(crop, (int(width * scale), int(height * scale)),
                           interpolation=cv2.INTER_AREA)
     ok, buffer = cv2.imencode(
         ".jpg", cv2.cvtColor(crop, cv2.COLOR_RGB2BGR),
-        [int(cv2.IMWRITE_JPEG_QUALITY), 85],
+        [int(cv2.IMWRITE_JPEG_QUALITY), quality],
     )
     if not ok:
         raise RuntimeError("聊天图片编码失败")
@@ -283,20 +356,30 @@ class WeChatOCR:
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        minimum_side = max(56, int(min(width, height) * 0.10))
+        minimum_side = max(40, int(min(width, height) * 0.08))
+        standard_minimum_side = max(56, int(min(width, height) * 0.10))
         margin = max(16, int(width * 0.035))
         candidates = []
         for contour in contours:
             x, y, box_width, box_height = cv2.boundingRect(contour)
-            if (minimum_side <= box_width <= int(width * 0.55)
-                    and minimum_side <= box_height <= int(height * 0.55)
+            center_y = y + box_height / 2
+            video_line = next((
+                line for line in text_lines or []
+                if _VIDEO_TEXT.search(line.text or "")
+                and abs(float(line.y) - area.y_top - center_y)
+                <= max(24, box_height * 0.8)
+            ), None)
+            is_video = video_line is not None
+            required_side = minimum_side if is_video else standard_minimum_side
+            if (required_side <= box_width <= int(width * 0.55)
+                    and required_side <= box_height <= int(height * 0.55)
                     and 0.45 <= box_width / box_height <= 3.0
                     and x >= margin and x + box_width <= width - margin
                     and y >= 0 and y + box_height <= height - 8):
-                candidates.append((box_width * box_height, x, y, box_width, box_height))
+                candidates.append((box_width * box_height, x, y, box_width, box_height, is_video))
         found = []
         found_images = []
-        for _, x, y, box_width, box_height in sorted(candidates, reverse=True):
+        for _, x, y, box_width, box_height, is_video in sorted(candidates, reverse=True):
             if any(abs(x - other[0]) < max(12, min(box_width, other[2]) // 2)
                    and abs(y - other[1]) < max(12, min(box_height, other[3]) // 2)
                    for other in found):
@@ -313,36 +396,89 @@ class WeChatOCR:
                 abs(float(line.y) - area.y_top - center_y) <= max(12, box_height * 0.35)
                 for line in text_lines or []
             )
-            if edge_ratio < 0.02 and dominant_ratio > 0.55 and overlaps_text:
+            if edge_ratio < 0.02 and dominant_ratio > 0.55 and overlaps_text and not is_video:
                 continue
             kind = "in" if x + box_width / 2 < width / 2 else "out"
+            media_type = "video" if is_video else "image"
+            recognized_text = ""
+            if is_video:
+                recognized_text = " ".join(
+                    text for _, text, _ in _texts(self.reader, region)
+                ).strip()[:500]
             found.append((x, y, box_width, box_height))
             found_images.append(ChatImage(
-                kind, float(y + box_height / 2 + area.y_top), _encode_image(region),
+                kind, float(y + box_height / 2 + area.y_top),
+                _encode_image(region, media_type), media_type=media_type,
+                recognized_text=recognized_text,
             ))
         return sorted(found_images, key=lambda image: image.y)
 
-    def messages(self, frame, area, short_text=False):
+    @staticmethod
+    def _same_label_text(original, refined):
+        original = re.sub(r"\s+", "", original)
+        refined = re.sub(r"\s+", "", refined)
+        if not original or not refined:
+            return False
+        if original in refined:
+            return True
+        chars = iter(refined)
+        return all(char in chars for char in original)
+
+    def _read_sender_label(self, crop, bounds, fallback):
+        left, top, right, bottom = (int(value) for value in bounds)
+        pad_x, pad_y = 4, 3
+        region = crop[max(0, top - pad_y):bottom + pad_y,
+                     max(0, left - pad_x):right + pad_x]
+        if region.size == 0:
+            return fallback.strip()
+        enlarged = cv2.resize(region, None, fx=3, fy=3,
+                              interpolation=cv2.INTER_CUBIC)
+        result, _ = self.reader(_region(enlarged), use_cls=False)
+        texts = [text.strip() for _, text, score in result or []
+                 if score >= 0.5 and text.strip()
+                 and self._same_label_text(fallback, text.strip())]
+        if not texts:
+            return fallback.strip()
+        return max(texts, key=lambda value: len(value))
+
+    def messages(self, frame, area, short_text=False, group=False):
         crop = frame[area.y_top:area.y_in, area.x0:area.x1]
         detected, _ = self.reader(_region(crop), use_cls=False)
         bubble_width = max(8, int(crop.shape[1] * 0.30))
         short_width = max(6, int(crop.shape[1] * 0.03))
         bubbles = []
+        sender_candidates = []
         for box, text, _ in detected or []:
             text = text.strip()
             bounds = _bounds(box)
             if not bounds or not text or _SYSTEM_TEXT.fullmatch("".join(text.split())):
                 continue
             box_width = bounds[2] - bounds[0]
+            center = (bounds[0] + bounds[2]) / 2 / max(1, crop.shape[1])
             file_like = bool(_FILE_NAME_TEXT.search(text))
-            if box_width < bubble_width:
+            if (group and center < 0.55 and box_width < crop.shape[1] * 0.55
+                    and _is_gray_sender_text(crop, bounds)):
+                sender_candidates.append((
+                    int((bounds[1] + bounds[3]) / 2), int(bounds[0]), int(bounds[1]),
+                    int(bounds[2]), int(bounds[3]), text,
+                ))
+                continue
+            if box_width < bubble_width and not file_like:
                 # 时间戳和系统提示居中显示，短消息贴近左右两侧。
-                if not file_like:
-                    if not short_text or box_width < short_width:
-                        continue
-                    center = (bounds[0] + bounds[2]) / 2 / max(1, crop.shape[1])
-                    if 0.34 <= center <= 0.66:
-                        continue
+                if 0.34 <= center <= 0.66:
+                    if group and center < 0.55:
+                        sender_candidates.append((
+                            int((bounds[1] + bounds[3]) / 2), int(bounds[0]), int(bounds[1]),
+                            int(bounds[2]), int(bounds[3]), text,
+                        ))
+                    continue
+                if not short_text and box_width < short_width:
+                    if group and center < 0.55:
+                        sender_candidates.append((
+                            int((bounds[1] + bounds[3]) / 2), int(bounds[0]), int(bounds[1]),
+                            int(bounds[2]), int(bounds[3]), text,
+                        ))
+                    continue
             left, top, right, bottom = (int(value) for value in bounds)
             kind = _message_kind(crop, bounds, crop.shape[1])
             bubbles.append((int((top + bottom) / 2), left, top, right, bottom, text, kind))
@@ -357,8 +493,17 @@ class WeChatOCR:
             else:
                 groups.append([bubble])
         lines = []
-        for group in groups:
-            members = sorted(group, key=lambda item: item[1])
+        used_senders = set()
+        for group_lines in groups:
+            members = sorted(group_lines, key=lambda item: item[1])
+            first = min(members, key=lambda item: item[2])
+            sender = ""
+            if group and first[6] == "in":
+                label = _find_group_sender(
+                    crop, first, sender_candidates, median_height, used_senders,
+                )
+                if label is not None:
+                    sender = self._read_sender_label(crop, label[1:5], label[5])
             lines.append(MessageLine(
                 members[0][6], " ".join(item[5] for item in members),
                 float(members[0][0] + area.y_top),
@@ -366,6 +511,7 @@ class WeChatOCR:
                 float(min(item[2] for item in members) + area.y_top),
                 float(max(item[3] for item in members) + area.x0),
                 float(max(item[4] for item in members) + area.y_top),
+                sender=sender,
             ))
         enhanced = []
         for line in lines:
@@ -394,7 +540,7 @@ class WeChatOCR:
             if sizes:
                 line = MessageLine(
                     line.kind, " ".join([line.text] + sizes), line.y,
-                    line.left, line.top, line.right, line.bottom,
+                    line.left, line.top, line.right, line.bottom, sender=line.sender,
                 )
             enhanced.append(line)
         return enhanced

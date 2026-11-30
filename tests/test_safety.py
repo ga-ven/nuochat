@@ -22,6 +22,12 @@ class SafetyTests(unittest.TestCase):
         self.assertFalse(guard.check("客户甲", "在吗", now=101).allowed)
         self.assertTrue(guard.check("客户乙", "在吗", now=101).allowed)
 
+    def test_duplicate_expires_after_window(self):
+        guard = ReplyGuard(cooldown=0, hourly_limit=1000)
+        guard.mark_sent("客户甲", "在吗", now=100)
+        self.assertFalse(guard.check("客户甲", "在吗", now=699).allowed)
+        self.assertTrue(guard.check("客户甲", "在吗", now=701).allowed)
+
     def test_cooldown_and_hourly_limit(self):
         guard = ReplyGuard(cooldown=8, hourly_limit=2)
         self.assertTrue(guard.check("客户甲", "第一条", now=100).allowed)

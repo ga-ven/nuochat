@@ -6,6 +6,7 @@ __pycache__/
 .mypy_cache/
 build/
 dist/
+.trash_*/
 *.spec.bak
 config.json
 config.json.*
@@ -16,8 +17,10 @@ secret.bin
 .nuochat.lock
 *.log
 *.nuochat-template.json
+*.nuochat-models.json
 received-files/
 generated-files/
+workflow-media/
 e2e-test-files/
 Thumbs.db
 Desktop.ini

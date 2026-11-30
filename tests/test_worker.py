@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import ANY, Mock, call, patch
 
+import cv2
 import numpy as np
 
 from nuochat.chat import TEST_CHAT_TITLE, message_key
@@ -14,7 +15,7 @@ from nuochat.content import (
 )
 from nuochat.delivery import DeliveryError, OutboundArtifact
 from nuochat.engine import LLMError, LLMResult, LLMUsage
-from nuochat.models import ChatImage, MessageLine
+from nuochat.models import ChatArea, ChatImage, MessageLine
 from nuochat.training import load_document
 from nuochat.worker import ArtifactVerificationError, CopilotWorker, ReplyDraft
 
@@ -68,6 +69,64 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("[我方/助手]", record.recognized_text)
         self.assertIn("[02] user\n客户问题", record.model_input)
         self.assertIn("[03] assistant\n历史回复", record.model_input)
+
+    def test_group_generation_preserves_senders_and_mentions_original_sender(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, assistant_name="小柚")
+        drafts = []
+        activities = []
+        worker.signals.draft.connect(drafts.append)
+        worker.signals.activity.connect(activities.append)
+        lines = [
+            MessageLine("in", "第一条", 10, sender="张三"),
+            MessageLine("in", "@小柚 在吗", 20, sender="李四"),
+        ]
+        worker._generate_reply(
+            "wechat:1:2", "项目群（4）", "@小柚 在吗", lines,
+        )
+        self.assertEqual(drafts[0].at_target, "李四")
+        self.assertIn("群成员：张三", activities[0].recognized_text)
+        self.assertIn("群成员：李四", activities[0].recognized_text)
+        self.assertIn("【群成员：张三】第一条", activities[0].model_input)
+        self.assertIn("【群成员：李四】@小柚 在吗", activities[0].model_input)
+
+    def test_group_generation_does_not_mention_back_for_other_recipient(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, assistant_name="小柚")
+        drafts = []
+        worker.signals.draft.connect(drafts.append)
+        worker._generate_reply(
+            "wechat:1:2", "项目群（4）", "@王五 在吗",
+            [MessageLine("in", "@王五 在吗", 10, sender="李四")],
+        )
+        self.assertEqual(drafts[0].at_target, "")
+
+    def test_group_generation_mentions_sender_when_ocr_drops_the_space(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, assistant_name="小柚")
+        drafts = []
+        worker.signals.draft.connect(drafts.append)
+        worker._generate_reply(
+            "wechat:1:2", "项目群（4）", "@小柚你是谁",
+            [MessageLine("in", "@小柚你是谁", 10, sender="Gaven")],
+        )
+        self.assertEqual(drafts[0].at_target, "Gaven")
+
+    def test_group_send_passes_at_target_to_wechat(self):
+        worker = self.make_worker()
+        draft = ReplyDraft(
+            "request-1", "wechat:1:2", "项目群（4）", "建议回复", "@小柚 在吗",
+            at_target="李四",
+        )
+        worker.drafts[draft.request_id] = draft
+        area = Mock()
+        worker._snapshot = Mock(return_value=(Mock(instance_id="wechat:1:2"), None, area))
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.return_value = "项目群（4）"
+        with patch("nuochat.worker.automation.fill_reply") as fill, \
+                patch("nuochat.worker.automation.send_filled_reply"):
+            self.assertTrue(worker._send(draft))
+        fill.assert_called_once_with("wechat:1:2", area, "建议回复", at_target="李四")
 
     def test_generation_failure_records_model_input_for_diagnostics(self):
         worker = self.make_worker()
@@ -302,11 +361,19 @@ class WorkerTests(unittest.TestCase):
         worker.config = replace(worker.config, test_mode=True, auto_switch=False)
         worker.instance_id = "wechat:1:2"
         frame = np.zeros((200, 300, 3), dtype=np.uint8)
-        area = Mock(x0=0, x1=300, y_top=10, y_in=100)
+        loaded_frame = np.full((200, 300, 3), 180, dtype=np.uint8)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
         instance = Mock(instance_id="wechat:1:2")
-        worker._snapshot = Mock(side_effect=[(instance, frame, area), (instance, frame, area)])
+        worker._snapshot = Mock(side_effect=[
+            (instance, frame, area), (instance, frame, area),
+            (instance, loaded_frame, area), (instance, loaded_frame, area),
+            (instance, loaded_frame, area),
+        ])
         worker._get_ocr = Mock()
-        worker._get_ocr.return_value.title.side_effect = ["客户甲", TEST_CHAT_TITLE]
+        worker._get_ocr.return_value.title.side_effect = [
+            "客户甲", TEST_CHAT_TITLE, TEST_CHAT_TITLE, TEST_CHAT_TITLE,
+            TEST_CHAT_TITLE, TEST_CHAT_TITLE,
+        ]
         worker._get_ocr.return_value.rows.return_value = [(100, TEST_CHAT_TITLE), (200, "客户乙")]
         worker._get_ocr.return_value.messages.return_value = [MessageLine("in", "测试消息", 20)]
         worker._generate_reply = Mock()
@@ -342,6 +409,174 @@ class WorkerTests(unittest.TestCase):
         worker._snapshot.assert_called_once_with("wechat:1:2")
         worker._generate_reply.assert_called_once_with(
             "wechat:1:2", "客户甲", "方便的话，请发我资料", lines, [],
+        )
+
+    def test_real_mode_processes_unread_selected_row_without_ocr_row_match(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, test_mode=False, auto_switch=True)
+        worker.instance_id = "wechat:1:2"
+        frame = np.zeros((200, 300, 3), dtype=np.uint8)
+        area = Mock(x0=300, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(return_value=(instance, frame, area))
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.return_value = "Gaven ★"
+        worker._get_ocr.return_value.rows.return_value = []
+        lines = [MessageLine("in", "你是谁", 20)]
+        worker._get_ocr.return_value.messages.return_value = lines
+        worker._generate_reply = Mock()
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.capture.is_selected_row", return_value=True), \
+                patch("nuochat.worker.automation.click_row") as click:
+            worker._scan_once()
+        click.assert_not_called()
+        worker._get_ocr.return_value.rows.assert_not_called()
+        worker._generate_reply.assert_called_once_with(
+            "wechat:1:2", "Gaven ★", "你是谁", lines, [],
+        )
+
+    def test_real_mode_waits_for_clicked_conversation_to_finish_switching(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, auto_switch=True)
+        worker.instance_id = "wechat:1:2"
+        old_frame = np.zeros((200, 300, 3), dtype=np.uint8)
+        new_frame = np.full((200, 300, 3), 200, dtype=np.uint8)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(side_effect=[
+            (instance, old_frame, area), (instance, old_frame, area),
+            (instance, new_frame, area), (instance, new_frame, area),
+            (instance, new_frame, area), (instance, new_frame, area),
+        ])
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.side_effect = [
+            "心平气和,福蕴孙家(9)", "心平气和,福蕴孙家(9)", "Gaven ★",
+            "Gaven ★", "Gaven ★", "Gaven ★", "Gaven ★",
+        ]
+        worker._get_ocr.return_value.rows.return_value = [(100, "Gaven")]
+        lines = [MessageLine("in", "新消息", 20)]
+        worker._get_ocr.return_value.messages.return_value = lines
+        worker._generate_reply = Mock()
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.automation.click_row"), \
+                patch("nuochat.worker.time.sleep"):
+            worker._scan_once()
+        worker._generate_reply.assert_called_once_with(
+            "wechat:1:2", "Gaven ★", "新消息", lines, [],
+        )
+
+    def test_real_mode_wrong_conversation_after_click_never_generates_reply(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, auto_switch=True)
+        worker.instance_id = "wechat:1:2"
+        frame = np.zeros((200, 300, 3), dtype=np.uint8)
+        area = Mock(x0=300, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(return_value=(instance, frame, area))
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.side_effect = [
+            "心平气和,福蕴孙家(9)", *(["心平气和,福蕴孙家(9)"] * 8),
+        ]
+        worker._get_ocr.return_value.rows.return_value = [(100, "Gaven")]
+        worker._get_ocr.return_value.messages.return_value = [
+            MessageLine("in", "群消息", 20),
+        ]
+        worker._generate_reply = Mock()
+        logs = []
+        worker.signals.log.connect(lambda source, text: logs.append(text))
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.automation.click_row"), \
+                patch("nuochat.worker.time.sleep"):
+            worker._scan_once()
+        worker._generate_reply.assert_not_called()
+        self.assertTrue(any("列表“Gaven”" in text and "心平气和" in text for text in logs))
+
+    def test_group_media_source_text_is_unique_per_frame(self):
+        worker = self.make_worker()
+        worker.config = replace(
+            worker.config, auto_switch=True, reply_groups=True,
+            understand_images=True, understand_content=False,
+        )
+        worker.instance_id = "wechat:1:2"
+        frame = np.zeros((200, 300, 3), dtype=np.uint8)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(return_value=(instance, frame, area))
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.return_value = "项目群（4）"
+        worker._get_ocr.return_value.messages.return_value = []
+        worker._get_ocr.return_value.images.return_value = [
+            ChatImage("in", 20, b"group-image-bytes"),
+        ]
+        worker._generate_reply = Mock()
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.capture.is_selected_row", return_value=True):
+            worker._scan_once()
+        args = worker._generate_reply.call_args.args
+        self.assertEqual(args[1], "项目群（4）")
+        self.assertRegex(args[2], r"^\[群成员图片:[0-9a-f]{12}\]$")
+
+    def test_stale_body_under_new_title_never_generates_reply(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, auto_switch=True)
+        worker.instance_id = "wechat:1:2"
+        group_frame = np.zeros((200, 300, 3), dtype=np.uint8)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(return_value=(instance, group_frame, area))
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.side_effect = (
+            ["心平气和,福蕴孙家(9)"] + ["Gaven ★"] * 20
+        )
+        worker._get_ocr.return_value.rows.return_value = [(100, "Gaven")]
+        worker._get_ocr.return_value.messages.return_value = [
+            MessageLine("in", "群里的视频", 20),
+        ]
+        worker._generate_reply = Mock()
+        logs = []
+        worker.signals.log.connect(lambda source, text: logs.append(text))
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.automation.click_row"), \
+                patch("nuochat.worker.time.sleep"), \
+                patch("nuochat.worker.time.monotonic",
+                      side_effect=[0, 1, 2, 3, 4, 5, 6, 7]):
+            worker._scan_once()
+        worker._generate_reply.assert_not_called()
+        self.assertNotIn("Gaven ★", worker.message_hashes)
+        self.assertTrue(any("尚未刷新" in text for text in logs))
+
+    def test_stale_group_body_is_not_read_after_switching_to_gaven(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, auto_switch=True)
+        worker.instance_id = "wechat:1:2"
+        group_frame = np.zeros((200, 300, 3), dtype=np.uint8)
+        gaven_frame = np.full((200, 300, 3), 200, dtype=np.uint8)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(side_effect=[
+            (instance, group_frame, area),
+            (instance, group_frame, area),
+            (instance, group_frame, area),
+            (instance, group_frame, area),
+            (instance, gaven_frame, area),
+            (instance, gaven_frame, area),
+            (instance, gaven_frame, area),
+        ])
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.side_effect = (
+            ["心平气和,福蕴孙家(9)", "心平气和,福蕴孙家(9)"]
+            + ["Gaven ★"] * 8
+        )
+        worker._get_ocr.return_value.rows.return_value = [(100, "Gaven")]
+        lines = [MessageLine("in", "在忙吗", 20)]
+        worker._get_ocr.return_value.messages.return_value = lines
+        worker._generate_reply = Mock()
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.automation.click_row"), \
+                patch("nuochat.worker.time.sleep"):
+            worker._scan_once()
+        worker._generate_reply.assert_called_once_with(
+            "wechat:1:2", "Gaven ★", "在忙吗", lines, [],
         )
 
     def test_real_mode_without_unread_ignores_own_ocr_drift(self):
@@ -404,14 +639,19 @@ class WorkerTests(unittest.TestCase):
         frames = [
             np.zeros((200, 300, 3), dtype=np.uint8),
             np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
         ]
-        area = Mock(x0=300, x1=300, y_top=10, y_in=100)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
         instance = Mock(instance_id="wechat:1:2")
         worker._snapshot = Mock(side_effect=[
             (instance, frame, area) for frame in frames
         ])
         worker._get_ocr = Mock()
-        worker._get_ocr.return_value.title.side_effect = ["客户甲", "deep breath"]
+        worker._get_ocr.return_value.title.side_effect = (
+            ["客户甲"] + ["deep breath"] * 5
+        )
         worker._get_ocr.return_value.rows.return_value = [(100, "deep breath08:14")]
         worker._get_ocr.return_value.messages.return_value = []
         worker._generate_reply = Mock()
@@ -434,14 +674,19 @@ class WorkerTests(unittest.TestCase):
         frames = [
             np.zeros((200, 300, 3), dtype=np.uint8),
             np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
         ]
-        area = Mock(x0=300, x1=300, y_top=10, y_in=100)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
         instance = Mock(instance_id="wechat:1:2")
         worker._snapshot = Mock(side_effect=[
             (instance, frame, area) for frame in frames
         ])
         worker._get_ocr = Mock()
-        worker._get_ocr.return_value.title.side_effect = ["客户甲", "项目群（4）"]
+        worker._get_ocr.return_value.title.side_effect = (
+            ["客户甲"] + ["项目群（4）"] * 5
+        )
         worker._get_ocr.return_value.rows.return_value = [
             (100, "项目群（4）99+昨天17:27"),
             (105, "最新消息预览"),
@@ -457,6 +702,172 @@ class WorkerTests(unittest.TestCase):
             "wechat:1:2", "项目群（4）", "群消息", lines, [],
         )
 
+    def test_real_mode_group_unread_accepts_truncated_list_title(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, auto_switch=True, reply_groups=True)
+        worker.instance_id = "wechat:1:2"
+        frames = [
+            np.zeros((200, 300, 3), dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+        ]
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(side_effect=[
+            (instance, frame, area) for frame in frames
+        ])
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.side_effect = (
+            ["客户甲"] + ["心平气和,福蕴孙家(9)"] * 5
+        )
+        worker._get_ocr.return_value.rows.return_value = [
+            (100, "心平气和，福蕴"),
+            (105, "最新消息预览"),
+        ]
+        lines = [MessageLine("in", "群消息", 20)]
+        worker._get_ocr.return_value.messages.return_value = lines
+        worker._generate_reply = Mock()
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.automation.click_row") as click:
+            worker._scan_once()
+        click.assert_called_once_with("wechat:1:2", 100)
+        worker._generate_reply.assert_called_once_with(
+            "wechat:1:2", "心平气和,福蕴孙家(9)", "群消息", lines, [],
+        )
+
+    def test_real_mode_unread_accepts_merged_badge_count_and_title_decoration(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, auto_switch=True)
+        worker.instance_id = "wechat:1:2"
+        frames = [
+            np.zeros((200, 300, 3), dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+        ]
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(side_effect=[
+            (instance, frame, area) for frame in frames
+        ])
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.side_effect = (
+            ["客户甲"] + ["Gaven ★"] * 5
+        )
+        worker._get_ocr.return_value.rows.return_value = [
+            (100, "1 Gaven"),
+            (105, "最新消息预览"),
+        ]
+        lines = [MessageLine("in", "新消息", 20)]
+        worker._get_ocr.return_value.messages.return_value = lines
+        worker._generate_reply = Mock()
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.automation.click_row") as click:
+            worker._scan_once()
+        click.assert_called_once_with("wechat:1:2", 100)
+        worker._generate_reply.assert_called_once_with(
+            "wechat:1:2", "Gaven ★", "新消息", lines, [],
+        )
+
+    def test_real_mode_group_list_title_without_member_count_is_accepted(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, auto_switch=True, reply_groups=True)
+        worker.instance_id = "wechat:1:2"
+        frames = [
+            np.zeros((200, 300, 3), dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+        ]
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(side_effect=[
+            (instance, frame, area) for frame in frames
+        ])
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.side_effect = (
+            ["Gaven"] + ["事业编+公务员+名校生+爸爸（6）"] * 5
+        )
+        worker._get_ocr.return_value.rows.return_value = [
+            (100, "事业编+公务员+名校生+爸爸"),
+        ]
+        lines = [MessageLine("in", "群消息", 20)]
+        worker._get_ocr.return_value.messages.return_value = lines
+        worker._generate_reply = Mock()
+        logs = []
+        worker.signals.log.connect(lambda source, text: logs.append(text))
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.automation.click_row") as click:
+            worker._scan_once()
+        click.assert_called_once_with("wechat:1:2", 100)
+        self.assertFalse(any("校验失败" in text for text in logs))
+        worker._generate_reply.assert_called_once_with(
+            "wechat:1:2", "事业编+公务员+名校生+爸爸（6）", "群消息", lines, [],
+        )
+
+    def test_real_mode_current_group_without_count_in_list_is_not_clicked(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, auto_switch=True, reply_groups=True)
+        worker.instance_id = "wechat:1:2"
+        frame = np.zeros((200, 300, 3), dtype=np.uint8)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(return_value=(instance, frame, area))
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.return_value = (
+            "事业编+公务员+名校生+爸爸（6）"
+        )
+        worker._get_ocr.return_value.rows.return_value = [
+            (100, "事业编+公务员+名校生+爸爸"),
+        ]
+        lines = [MessageLine("in", "群消息", 20)]
+        worker._get_ocr.return_value.messages.return_value = lines
+        worker._generate_reply = Mock()
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.automation.click_row") as click:
+            worker._scan_once()
+        click.assert_not_called()
+        worker._generate_reply.assert_called_once_with(
+            "wechat:1:2", "事业编+公务员+名校生+爸爸（6）", "群消息", lines, [],
+        )
+
+    def test_real_mode_processes_numbered_group_avatar_badge(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, auto_switch=True, reply_groups=True)
+        worker.instance_id = "wechat:1:2"
+        frame = np.full((700, 1000, 3), 30, dtype=np.uint8)
+        cv2.circle(frame, (112, 204), 8, (240, 45, 50), -1)
+        cv2.putText(frame, "1", (110, 208), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.35, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.circle(frame, (175, 204), 5, (240, 45, 50), -1)
+        loaded = frame.copy()
+        loaded[120:640, 320:960] = 255
+        area = ChatArea(300, 92, 980, 666, (30, 30, 31), 32)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(side_effect=[
+            (instance, frame, area), (instance, frame, area),
+            (instance, loaded, area), (instance, loaded, area),
+            (instance, loaded, area),
+        ])
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.side_effect = (
+            ["客户甲"] + ["项目群（4）"] * 5
+        )
+        worker._get_ocr.return_value.rows.return_value = [(204, "项目群（4）")]
+        lines = [MessageLine("in", "群消息", 500)]
+        worker._get_ocr.return_value.messages.return_value = lines
+        worker._generate_reply = Mock()
+        with patch("nuochat.worker.automation.click_row") as click:
+            worker._scan_once()
+        click.assert_called_once_with("wechat:1:2", 204)
+        worker._generate_reply.assert_called_once_with(
+            "wechat:1:2", "项目群（4）", "群消息", lines, [],
+        )
+
     def test_real_mode_switched_unread_does_not_reply_to_recently_sent_message(self):
         worker = self.make_worker()
         worker.config = replace(worker.config, test_mode=False, auto_switch=True)
@@ -464,14 +875,19 @@ class WorkerTests(unittest.TestCase):
         frames = [
             np.zeros((200, 300, 3), dtype=np.uint8),
             np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
+            np.full((200, 300, 3), 255, dtype=np.uint8),
         ]
-        area = Mock(x0=300, x1=300, y_top=10, y_in=100)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
         instance = Mock(instance_id="wechat:1:2")
         worker._snapshot = Mock(side_effect=[
-            (instance, frames[0], area), (instance, frames[1], area),
+            (instance, frame, area) for frame in frames
         ])
         worker._get_ocr = Mock()
-        worker._get_ocr.return_value.title.side_effect = ["客户甲", "客户乙"]
+        worker._get_ocr.return_value.title.side_effect = (
+            ["客户甲"] + ["客户乙"] * 5
+        )
         worker._get_ocr.return_value.rows.return_value = [(100, "客户乙")]
         worker._get_ocr.return_value.messages.return_value = [
             MessageLine("in", "建议回复", 30),
@@ -665,13 +1081,18 @@ class WorkerTests(unittest.TestCase):
         worker.config = replace(worker.config, test_mode=False, auto_switch=True)
         worker.instance_id = "wechat:1:2"
         frame = np.zeros((200, 300, 3), dtype=np.uint8)
-        area = Mock(x0=300, x1=300, y_top=10, y_in=100)
+        loaded = np.full((200, 300, 3), 255, dtype=np.uint8)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
         instance = Mock(instance_id="wechat:1:2")
         worker._snapshot = Mock(side_effect=[
             (instance, frame, area), (instance, frame, area),
+            (instance, loaded, area), (instance, loaded, area),
+            (instance, loaded, area),
         ])
         worker._get_ocr = Mock()
-        worker._get_ocr.return_value.title.side_effect = ["客户甲", "客户乙"]
+        worker._get_ocr.return_value.title.side_effect = (
+            ["客户甲"] + ["客户乙"] * 5
+        )
         worker._get_ocr.return_value.rows.return_value = [
             (100, "客户甲方便的话，请发我资料"), (200, "客户乙"),
         ]
@@ -679,12 +1100,16 @@ class WorkerTests(unittest.TestCase):
         worker._get_ocr.return_value.messages.return_value = lines
         worker._generate_reply = Mock()
         with patch("nuochat.worker.capture.find_unread_rows", return_value=[100, 200]), \
+                patch("nuochat.worker.capture.is_selected_row", side_effect=lambda frame, y, x0: y == 100), \
                 patch("nuochat.worker.automation.click_row") as click:
             worker._scan_once()
         click.assert_called_once_with("wechat:1:2", 200)
-        post_click_snapshot = worker._snapshot.call_args_list[-1]
-        self.assertEqual(post_click_snapshot.args, ("wechat:1:2",))
-        self.assertIs(post_click_snapshot.kwargs["previous_frame"], frame)
+        switch_call = next(
+            snapshot_call for snapshot_call in worker._snapshot.call_args_list
+            if "previous_frame" in snapshot_call.kwargs
+        )
+        self.assertEqual(switch_call.args, ("wechat:1:2",))
+        self.assertIs(switch_call.kwargs["previous_frame"], frame)
         worker._generate_reply.assert_called_once_with(
             "wechat:1:2", "客户乙", "你好", lines, [],
         )
@@ -984,8 +1409,30 @@ class WorkerTests(unittest.TestCase):
     def test_generate_reply_passes_images_to_model(self):
         worker = self.make_worker()
         image = ChatImage("in", 20, b"image-bytes")
-        worker._generate_reply("wechat:1:2", "客户甲", "[图片]", [], images=[image])
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("nuochat.worker.default_config_path", return_value=Path(directory) / "config.json"):
+            worker._generate_reply("wechat:1:2", "客户甲", "[图片]", [], images=[image])
         self.assertEqual(worker.llm.generate_with_usage.call_args.kwargs["images"], [image])
+
+    def test_generate_reply_passes_video_frame_and_records_visible_text(self):
+        worker = self.make_worker()
+        image = ChatImage(
+            "in", 20, b"video-frame", media_type="video", recognized_text="课程99元",
+        )
+        activities = []
+        worker.signals.activity.connect(activities.append)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("nuochat.worker.default_config_path", return_value=Path(directory) / "config.json"):
+            worker._generate_reply(
+                "wechat:1:2", "客户甲", "[视频画面]", [], images=[image],
+            )
+            self.assertTrue(Path(activities[0].media_previews[0].path).is_file())
+        self.assertEqual(worker.llm.generate_with_usage.call_args.kwargs["images"], [image])
+        self.assertIn("客户视频画面", activities[0].recognized_text)
+        self.assertIn("课程99元", activities[0].recognized_text)
+        self.assertIn("视频可见帧", activities[0].media_summary)
+        self.assertEqual(len(activities[0].media_previews), 1)
+        self.assertNotIn("video-frame", activities[0].model_input)
 
     def test_send_keeps_short_reply_in_one_natural_message(self):
         worker = self.make_worker()
@@ -1660,11 +2107,21 @@ class ContentWorkerTests(unittest.TestCase):
         worker = self.make_worker()
         self.assertTrue(worker._valid_title("张 三", "张三"))
         self.assertTrue(worker._valid_title("客户甲…", "客户甲"))
+        self.assertTrue(worker._valid_title("客户甲…", "客户甲公司"))
+        self.assertTrue(worker._valid_title("Gaven", "Gaven ★"))
+        self.assertTrue(worker._valid_title("项目群(4)", "项目群（4）"))
+        self.assertTrue(worker._valid_title("心平气和，福蕴", "心平气和,福蕴孙家(9)"))
         self.assertTrue(worker._valid_title("A B", "A B"))
         self.assertFalse(worker._valid_title("A B", "AB"))
         self.assertFalse(worker._valid_title("A.B", "AB"))
         self.assertFalse(worker._valid_title("项目.群（3）", "项目群（3）"))
         self.assertFalse(worker._valid_title("张三", "张三（备用）"))
+        self.assertFalse(worker._valid_title("客户甲", "客户甲公司"))
+        self.assertTrue(worker._valid_title("项目群聊", "项目群聊（3）"))
+        self.assertTrue(worker._valid_title(
+            "事业编+公务员+名校生+爸爸", "事业编+公务员+名校生+爸爸（6）",
+        ))
+        self.assertFalse(worker._valid_title("项目群…", "项目群（3）"))
         self.assertFalse(worker._valid_title("项目群（3）", "项目群（4）"))
         self.assertFalse(worker._valid_title("", "客户甲"))
 
@@ -1753,6 +2210,26 @@ class FailoverTraceTests(unittest.TestCase):
         self.assertIn("主用：失败", caught.exception.channel_trace)
         self.assertIn("备用：失败", caught.exception.channel_trace)
         self.assertIn("兜底：失败", caught.exception.channel_trace)
+
+    def test_image_rejection_falls_back_to_text_without_leaking_key(self):
+        worker = self.make_worker()
+        worker.config = replace(
+            worker.config, backup_base_url="", fallback_base_url="",
+        )
+        rejected = LLMError("API 请求失败：HTTP 400")
+        rejected.status_code = 400
+        worker.llm.generate_with_usage.side_effect = [
+            rejected,
+            LLMResult("文字回复", LLMUsage(10, 2, 12), "primary-model"),
+        ]
+        image = ChatImage("in", 20, b"video-frame", media_type="video")
+        result = worker._generate_with_failover(
+            "客户甲", [MessageLine("in", "[视频]", 10)], images=[image],
+        )
+        self.assertEqual(result.text, "文字回复")
+        self.assertEqual(worker.llm.generate_with_usage.call_args_list[0].kwargs["images"], [image])
+        self.assertIsNone(worker.llm.generate_with_usage.call_args_list[1].kwargs["images"])
+        self.assertIn("降级为纯文字重试", result.channel_trace)
 
     def test_missing_channels_are_rejected_before_trace(self):
         worker = self.make_worker()

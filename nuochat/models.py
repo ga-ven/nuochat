@@ -36,6 +36,7 @@ class MessageLine:
     top: float = 0.0
     right: float = 0.0
     bottom: float = 0.0
+    sender: str = ""
 
 
 @dataclass(frozen=True)
@@ -44,10 +45,14 @@ class ChatImage:
     y: float
     data: bytes
     mime_type: str = "image/jpeg"
+    media_type: str = "image"
+    recognized_text: str = ""
+    sender: str = ""
 
     @property
     def text(self):
-        return "[图片]"
+        label = "[视频画面]" if self.media_type == "video" else "[图片]"
+        return f"{label} {self.recognized_text}".strip()
 
 
 @dataclass(frozen=True)

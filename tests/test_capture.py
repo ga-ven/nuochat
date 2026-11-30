@@ -6,10 +6,10 @@ import numpy as np
 
 from nuochat import automation
 from nuochat.capture import (
-    _PER_MONITOR_AWARE_V2, _rgb_frame, find_unread_rows, locate_chat_area,
-    per_monitor_dpi, wait_for_changed_frame, wait_for_frame,
+    _PER_MONITOR_AWARE_V2, _rgb_frame, find_unread_rows, is_selected_row,
+    locate_chat_area, per_monitor_dpi, wait_for_changed_frame, wait_for_frame,
 )
-from nuochat.models import ChatArea, WeChatInstance
+from nuochat.models import ChatArea, MessageLine, WeChatInstance
 from nuochat.ocr import WeChatOCR
 
 
@@ -37,6 +37,30 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertTrue(any(abs(row - 220) <= 2 for row in rows))
         self.assertTrue(any(abs(row - 460) <= 2 for row in rows))
+
+    def test_unread_numbered_group_badge_on_avatar(self):
+        frame = np.full((700, 1000, 3), 30, dtype=np.uint8)
+        cv2.rectangle(frame, (75, 190), (120, 235), (70, 90, 110), -1)
+        cv2.circle(frame, (92, 224), 5, (240, 45, 50), -1)
+        cv2.circle(frame, (112, 204), 8, (240, 45, 50), -1)
+        cv2.putText(frame, "1", (110, 208), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.35, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.circle(frame, (175, 204), 5, (240, 45, 50), -1)
+        rows = find_unread_rows(frame, 300)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(abs(rows[0] - 204) <= 2)
+
+    def test_unread_numbered_group_badge_scales_with_dpi(self):
+        frame = np.full((647, 894, 3), 30, dtype=np.uint8)
+        cv2.circle(frame, (204, 551), 11, (240, 45, 50), -1)
+        cv2.putText(frame, "1", (201, 557), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5, (255, 255, 255), 1, cv2.LINE_AA)
+        self.assertTrue(any(abs(row - 551) <= 2 for row in find_unread_rows(frame, 537)))
+
+    def test_unread_ignores_red_title_decoration(self):
+        frame = np.full((700, 1000, 3), 30, dtype=np.uint8)
+        cv2.circle(frame, (175, 220), 6, (240, 45, 50), -1)
+        self.assertEqual(find_unread_rows(frame, 294), [])
 
     def test_unread_components_at_narrow_window_scale(self):
         frame = np.full((647, 894, 3), 250, dtype=np.uint8)
@@ -77,6 +101,19 @@ class CaptureTests(unittest.TestCase):
     def test_unread_empty_frames_fail_closed(self):
         self.assertEqual(find_unread_rows(np.empty((0, 100, 3), dtype=np.uint8), 300), [])
         self.assertEqual(find_unread_rows(np.empty((100, 0, 3), dtype=np.uint8), 300), [])
+
+    def test_selected_row_detects_green_highlight_and_ignores_avatar(self):
+        frame = np.full((700, 1000, 3), 30, dtype=np.uint8)
+        frame[210:250, 200:296] = (20, 170, 105)
+        frame[210:250, 80:140] = (30, 200, 80)
+        cv2.circle(frame, (260, 230), 9, (240, 45, 50), -1)
+        self.assertTrue(is_selected_row(frame, 230, 300))
+        self.assertFalse(is_selected_row(frame, 100, 300))
+
+    def test_selected_row_detects_light_theme_highlight(self):
+        frame = np.full((700, 1000, 3), 245, dtype=np.uint8)
+        frame[210:250, 200:296] = (190, 230, 200)
+        self.assertTrue(is_selected_row(frame, 230, 300))
 
     def test_unread_right_badge_scan_scales_with_dpi(self):
         frame = np.full((700, 1200, 3), 30, dtype=np.uint8)
@@ -230,6 +267,22 @@ class CaptureTests(unittest.TestCase):
         ocr.reader = Mock(return_value=([(box, "客户甲", 0.9)], None))
         self.assertEqual(ocr.rows(frame, 300, centers=[200]), [(200.0, "客户甲")])
 
+    def test_targeted_rows_preserve_text_on_selected_green_row(self):
+        frame = np.full((700, 1000, 3), 30, dtype=np.uint8)
+        frame[184:256, :300] = (20, 170, 105)
+        cv2.putText(frame, "Customer", (100, 225), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, (245, 245, 245), 1, cv2.LINE_AA)
+        ocr = WeChatOCR.__new__(WeChatOCR)
+
+        def read_crop(image, use_cls=False):
+            self.assertEqual(image.ndim, 2)
+            self.assertGreater(len(np.unique(image)), 8)
+            box = [[10, 54], [110, 54], [110, 70], [10, 70]]
+            return [(box, "客户甲", 0.9)], None
+
+        ocr.reader = Mock(side_effect=read_crop)
+        self.assertEqual(ocr.rows(frame, 300, centers=[220]), [(220.0, "客户甲")])
+
     def test_targeted_rows_include_first_conversation_title(self):
         frame = np.full((1132, 1564, 3), 250, dtype=np.uint8)
         ocr = WeChatOCR.__new__(WeChatOCR)
@@ -311,6 +364,24 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(lines[0].kind, "in")
         self.assertEqual(lines[0].text, "report.pdf 12.5K")
 
+    def test_group_messages_keep_distinct_sender_nicknames(self):
+        frame = np.full((300, 600, 3), 250, dtype=np.uint8)
+        cv2.rectangle(frame, (80, 18), (150, 30), (150, 150, 150), -1)
+        cv2.rectangle(frame, (80, 42), (230, 62), (250, 250, 250), -1)
+        cv2.rectangle(frame, (80, 98), (160, 110), (150, 150, 150), -1)
+        cv2.rectangle(frame, (80, 122), (210, 142), (250, 250, 250), -1)
+        area = ChatArea(0, 0, 600, 290, (250, 250, 250), 0)
+        ocr = WeChatOCR.__new__(WeChatOCR)
+        ocr.reader = Mock(return_value=([
+            ([[80, 18], [150, 18], [150, 30], [80, 30]], "张三", 0.95),
+            ([[80, 42], [230, 42], [230, 62], [80, 62]], "@小柚 请看第一条", 0.95),
+            ([[80, 98], [160, 98], [160, 110], [80, 110]], "李四", 0.95),
+            ([[80, 122], [210, 122], [210, 142], [80, 142]], "这是第二条", 0.95),
+        ], None))
+        lines = ocr.messages(frame, area, group=True)
+        self.assertEqual([line.sender for line in lines], ["张三", "李四"])
+        self.assertEqual([line.text for line in lines], ["@小柚 请看第一条", "这是第二条"])
+
     def test_image_messages_are_extracted_without_writing_files(self):
         frame = np.full((400, 600, 3), 235, dtype=np.uint8)
         cv2.rectangle(frame, (80, 50), (260, 220), (20, 80, 200), -1)
@@ -322,6 +393,29 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual([image.kind for image in images], ["in", "out"])
         self.assertTrue(all(image.data.startswith(b"\xff\xd8") for image in images))
         self.assertTrue(all(image.mime_type == "image/jpeg" for image in images))
+
+    def test_small_video_card_is_labelled_and_ocr_enhanced(self):
+        frame = np.full((400, 600, 3), 235, dtype=np.uint8)
+        cv2.rectangle(frame, (80, 50), (220, 100), (20, 80, 200), -1)
+        cv2.circle(frame, (150, 75), 10, (240, 240, 240), -1)
+        area = ChatArea(40, 50, 580, 370, (235, 235, 235), 40)
+        ocr = WeChatOCR.__new__(WeChatOCR)
+        box = [[5, 5], [100, 5], [100, 25], [5, 25]]
+        ocr.reader = Mock(return_value=([(box, "课程99元", 0.9)], None))
+        lines = [MessageLine("in", "[视频] 00:12", 75)]
+        images = ocr.images(frame, area, lines)
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0].media_type, "video")
+        self.assertEqual(images[0].recognized_text, "课程99元")
+        self.assertIn("[视频画面]", images[0].text)
+
+    def test_video_frame_is_compressed_for_model_input(self):
+        from nuochat.ocr import _encode_image
+
+        frame = np.zeros((600, 1200, 3), dtype=np.uint8)
+        encoded = _encode_image(frame, "video")
+        decoded = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertLessEqual(max(decoded.shape[:2]), 768)
 
     def test_per_monitor_dpi_restores_previous_context(self):
         with patch("nuochat.capture.u32") as user32:

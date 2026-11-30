@@ -16,9 +16,10 @@ from PySide6.QtWidgets import (
 from . import __app_name__, __version__
 from .chat import TEST_CHAT_TITLE
 from .config import (
-    DEFAULT_CHAT_PROMPT, MAX_PROMPT_TEMPLATE_CHARS, PROMPT_TEMPLATE_SUFFIX,
-    PROMPT_TEMPLATES, AppConfig, default_config_path, load_config,
-    load_prompt_template, save_config, save_prompt_template,
+    DEFAULT_CHAT_PROMPT, MAX_PROMPT_TEMPLATE_CHARS, MODEL_CONFIG_SUFFIX,
+    PROMPT_TEMPLATE_SUFFIX, PROMPT_TEMPLATES, AppConfig, default_config_path,
+    load_config, load_model_config, load_prompt_template, save_config,
+    save_model_config, save_prompt_template,
 )
 from .instance import InstanceLock, other_nuochat_window_pids
 from .secrets import SecretStore
@@ -28,6 +29,7 @@ from .power import (
     session_change_state, unregister_session_notifications,
 )
 from .training import MAX_TRAINING_CHARS, load_training_document
+from .window_border import WindowBorderManager, instance_icon
 from .worker import CopilotWorker
 
 
@@ -193,7 +195,9 @@ class CopilotWindow(QMainWindow):
         self.workflow_dialog = None
         self.dark_mode = False
         self._connected = False
+        self._session_locked = False
         self._base_config = AppConfig()
+        self.window_borders = WindowBorderManager(self)
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(700)
@@ -218,6 +222,7 @@ class CopilotWindow(QMainWindow):
         self.worker.signals.connected.connect(self._set_connected)
         self._build_ui()
         self._load()
+        self._update_window_borders()
         self._session_notifications_registered = register_session_notifications(self.winId())
         if not self._session_notifications_registered:
             self._append_log("系统", "无法注册 Windows 锁屏通知，锁屏自动暂停不可用")
@@ -228,8 +233,12 @@ class CopilotWindow(QMainWindow):
         if eventType == "windows_generic_MSG":
             state = session_change_state(message)
             if state == WTS_SESSION_LOCK:
+                self._session_locked = True
+                self._update_window_borders()
                 self.worker.set_session_locked(True)
             elif state == WTS_SESSION_UNLOCK:
+                self._session_locked = False
+                self._update_window_borders()
                 self.worker.set_session_locked(False)
         return False, 0
 
@@ -496,13 +505,25 @@ class CopilotWindow(QMainWindow):
         self.fallback_key_input.setPlaceholderText("留空表示保持已加密保存的密钥")
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
+        self.import_models_button = QPushButton("导入模型配置")
+        self.import_models_button.setToolTip("导入主用、备用、兜底通道的 Base URL 和模型名称，不包含 API Key")
+        self.export_models_button = QPushButton("导出模型配置")
+        self.export_models_button.setToolTip("导出当前模型通道为本地 JSON，不包含 API Key")
         self.save_button = QPushButton("保存设置与密钥")
         self.test_button = QPushButton("测试连接")
         self.clear_key_button = QPushButton("清除密钥")
+        action_row.addWidget(self.import_models_button)
+        action_row.addWidget(self.export_models_button)
         action_row.addWidget(self.save_button)
         action_row.addWidget(self.test_button)
         action_row.addWidget(self.clear_key_button)
         action_row.addStretch()
+        model_config_hint = QLabel(
+            "导入/导出仅包含主用、备用、兜底通道的 Base URL 和模型名称，不包含 API Key；"
+            "导入不会修改本机已保存的密钥。"
+        )
+        model_config_hint.setObjectName("hint")
+        model_config_hint.setWordWrap(True)
         failover_hint = QLabel(
             "按主用 → 备用 → 兜底顺序调用：某个通道报错、超时或返回空内容时自动切换下一个；"
             "未填写 Base URL 的通道会被跳过。"
@@ -518,8 +539,11 @@ class CopilotWindow(QMainWindow):
         form.addRow("兜底 Base URL", self.fallback_base_url)
         form.addRow("兜底模型", self.fallback_model)
         form.addRow("兜底 API Key", self.fallback_key_input)
+        form.addRow("", model_config_hint)
         form.addRow("", failover_hint)
         form.addRow("", action_row)
+        self.import_models_button.clicked.connect(self._import_model_config)
+        self.export_models_button.clicked.connect(self._export_model_config)
         self.save_button.clicked.connect(lambda: self._save())
         self.test_button.clicked.connect(self._test)
         self.clear_key_button.clicked.connect(self._clear_key)
@@ -534,8 +558,6 @@ class CopilotWindow(QMainWindow):
         self.prompt_template.addItem("默认模板", DEFAULT_CHAT_PROMPT)
         for name, text in PROMPT_TEMPLATES.items():
             self.prompt_template.addItem(name, text)
-        self.load_template_button = QPushButton("载入模板")
-        self.load_template_button.setToolTip("载入后会替换当前客服提示词，可继续编辑")
         self.import_template_button = QPushButton("导入客服模板")
         self.import_template_button.setToolTip(
             f"导入本地客服模板 JSON，最多 {MAX_PROMPT_TEMPLATE_CHARS:,} 字符，不包含 API Key 或聊天记录"
@@ -548,7 +570,6 @@ class CopilotWindow(QMainWindow):
         template_row.setSpacing(8)
         template_row.addWidget(QLabel("客服模板"))
         template_row.addWidget(self.prompt_template, 1)
-        template_row.addWidget(self.load_template_button)
         template_row.addWidget(self.import_template_button)
         template_row.addWidget(self.export_template_button)
         layout.addLayout(template_row)
@@ -563,6 +584,17 @@ class CopilotWindow(QMainWindow):
         training_row.addWidget(self.training_status, 1)
         training_row.addWidget(self.remove_training_button)
         layout.addLayout(training_row)
+        self.assistant_name = QLineEdit()
+        self.assistant_name.setMaxLength(100)
+        self.assistant_name.setPlaceholderText("例如：小柚")
+        self.assistant_name.setToolTip("群聊中只有 @ 到这个昵称时，才会 @ 回原发送者")
+        name_hint = QLabel(
+            "填写你在该微信账号的群聊昵称；收到 @你 的群消息时，回复会 @ 回原发送者。"
+        )
+        name_hint.setObjectName("hint")
+        name_hint.setWordWrap(True)
+        layout.addWidget(self.assistant_name)
+        layout.addWidget(name_hint)
         prompt_box = QGroupBox("客服提示词")
         prompt_layout = QVBoxLayout(prompt_box)
         prompt_layout.setContentsMargins(8, 8, 8, 8)
@@ -572,7 +604,7 @@ class CopilotWindow(QMainWindow):
         self.system_prompt.setPlainText(AppConfig().system_prompt)
         prompt_layout.addWidget(self.system_prompt)
         layout.addWidget(prompt_box, 1)
-        self.load_template_button.clicked.connect(self._load_prompt_template)
+        self.prompt_template.currentIndexChanged.connect(self._load_prompt_template)
         self.import_template_button.clicked.connect(self._import_prompt_template)
         self.export_template_button.clicked.connect(self._export_prompt_template)
         self.import_training_button.clicked.connect(self._import_training_document)
@@ -610,11 +642,11 @@ class CopilotWindow(QMainWindow):
         self.open_signin_settings_button.setToolTip(
             "手动设置 Windows 离开后是否自动锁屏；糯聊不会静默修改系统安全策略")
         self.open_signin_settings_button.clicked.connect(self._open_windows_signin_settings)
-        self.understand_images = QCheckBox("理解聊天图片（需要视觉模型）")
-        self.understand_images.setToolTip("提取最近 3 张聊天图片并发送到当前配置的大模型通道")
+        self.understand_images = QCheckBox("理解聊天图片和视频画面（需要视觉模型）")
+        self.understand_images.setToolTip("提取最近 3 张聊天图片或视频画面并发送到当前配置的大模型通道")
         image_hint = QLabel(
-            "开启后，聊天图片会与本机文字上下文一起发送到你配置的 API；"
-            "请使用支持图片输入的模型。"
+            "开启后，聊天图片、视频封面和聊天记录中的视频画面会与本机文字上下文一起发送到你配置的 API；"
+            "视频只发送当前可见画面，不下载或上传完整视频。请使用支持图片输入的模型。"
         )
         image_hint.setObjectName("hint")
         image_hint.setWordWrap(True)
@@ -936,7 +968,8 @@ class CopilotWindow(QMainWindow):
             "3. 每次发送前都会重新确认聊天窗口与会话标题；标题变化时停止发送。\n\n"
             "4. API Key 使用 Windows DPAPI 加密保存在本机，不写入配置文件或日志。\n\n"
             "5. OCR 在本机运行，但最近若干条可见消息和你的提示词会发送到你配置的大模型 API；"
-            "条数在“频率与连接”中设置，开启图片理解时最近 3 张聊天图片也会发送。\n\n"
+            "条数在“频率与连接”中设置，开启图片理解时最近 3 张聊天图片或视频画面也会发送，"
+            "相应缩略图仅保存在本机工作流目录并随历史记录清理。\n\n"
             "6. 随机回复间隔只用于平滑发送节奏，不代表可以绕过平台限制；冷却、去重和每小时上限仍然生效。\n\n"
             "7. 请仅用于你有权管理的聊天账号。发送前确认回复内容，遵守平台规则和当地法律。\n\n"
             "8. 岗前培训文档内容会随每次模型请求发送到你配置的 API，请勿导入密钥、身份证号等敏感信息。\n\n"
@@ -1018,7 +1051,7 @@ class CopilotWindow(QMainWindow):
             token_text = (
                 f"{record.total_tokens:,} Token" if record.total_tokens else "Token 未返回"
             )
-            image_text = " · 图片" if record.had_image else ""
+            image_text = " · 图片/视频" if record.had_image else ""
             content_text = " · 内容" if record.content_summary else ""
             file_text = f" · 附件 {record.artifact_summary}" if record.artifact_summary else ""
             preview = " ".join(record.reply.split())[:90] or "模型未生成回复"
@@ -1257,41 +1290,84 @@ class CopilotWindow(QMainWindow):
                 "font-size:17px; font-weight:700; padding:2px 0px;'>&#8595;</div>"
             )
 
+        def media_card(number):
+            figures = []
+            for preview in record.media_previews:
+                path = Path(preview.path)
+                if not path.is_file():
+                    continue
+                media_label = "视频可见帧" if preview.media_type == "video" else "聊天图片"
+                sender = f"群成员：{preview.sender} · " if preview.sender else ""
+                caption = sender + media_label
+                if preview.recognized_text.strip():
+                    caption += " · OCR：" + preview.recognized_text.strip()
+                figures.append(
+                    "<div style='display:inline-block; vertical-align:top; width:220px; "
+                    f"margin:0 8px 8px 0; border:1px solid {colors['border']}; "
+                    f"background:{colors['surface']}; padding:6px;'>"
+                    f"<img src='{html.escape(path.as_uri(), quote=True)}' "
+                    "style='max-width:206px; max-height:150px;'><br>"
+                    f"<div style='color:{colors['muted']}; font-size:11px; margin-top:4px;'>"
+                    f"{html.escape(caption)}</div></div>"
+                )
+            if not figures:
+                return ""
+            body = record.media_summary.strip() or "本机 OCR 采集到的图片或视频可见帧。"
+            return (
+                f"<table width='100%' cellspacing='0' cellpadding='9' "
+                f"style='border:1px solid {colors['border']}; background-color:{colors['surface_alt']};'>"
+                "<tr><td>"
+                f"<div style='color:{colors['title']}; font-size:13px; font-weight:700;'>"
+                f"{number} · OCR 媒体采集</div>"
+                f"<div style='color:{colors['muted']}; font-size:11px;'>"
+                "图片与视频当前可见帧 · 原图/base64 不进入统计文件</div>"
+                f"<div style='color:{colors['text']}; font-size:12px; margin:6px 0;'>"
+                f"{self._workflow_escape(body)}</div>"
+                + "".join(figures)
+                + "</td></tr></table>"
+            )
+
         warning_status = record.status in {
             "生成失败", "发送失败", "发送状态不确定", "已丢弃", "待审核",
         }
+        media_html = media_card("03")
+        offset = 1 if media_html else 0
         parts = [
             card("01", "聊天采集", f"{stamp} · 会话：{record.title}",
                  f"触发消息：\n{source_text}"),
             arrow(),
-            card("02", "本地 OCR", "识别会话标题、未读红点和消息气泡",
+            card("02", "本地 OCR", "识别会话标题、未读红点、消息气泡和发送者",
                  recognized_text),
+        ]
+        if media_html:
+            parts.extend((arrow(), media_html))
+        parts.extend((
             arrow(),
-            card("03", "上下文选择",
-                 f"进入模型：{context} · 图片：{'包含' if record.had_image else '无'}",
+            card(f"{3 + offset:02d}", "上下文选择",
+                 f"进入模型：{context} · 图片/视频画面：{'包含' if record.had_image else '无'}",
                  f"当前会话：{record.title}\n"
                  f"采集到的可见消息：{record.visible_messages or '旧记录未保存'} 条\n"
                  f"实际送入模型：{record.context_messages or '旧记录未保存'} 条\n"
                  f"上下文上限：{record.context_limit or '旧记录未保存'} 条\n"
-                 "规则：按界面顺序取最近的上下文消息；图片单独附加；不保存 base64。"),
+                 "规则：按界面顺序取最近的上下文消息；图片与视频可见帧单独附加；不保存 base64。"),
             arrow(),
-            card("04", "外部内容过滤", "链接、公众号文章、聊天文件作为不可信参考资料",
+            card(f"{4 + offset:02d}", "外部内容过滤", "链接、公众号文章、聊天文件作为不可信参考资料",
                  content_text, "warning" if record.content_summary else "muted"),
             arrow(),
-            card("05", "实际模型输入", "按发送顺序 · 不含 API Key",
+            card(f"{5 + offset:02d}", "实际模型输入", "按发送顺序 · 不含 API Key",
                  model_input),
             arrow(),
-            card("06", "模型通道尝试", "主用 → 备用 → 兜底",
+            card(f"{6 + offset:02d}", "模型通道尝试", "主用 → 备用 → 兜底",
                  channel_text, "warning" if "失败" in channel_text else "normal"),
             arrow(),
-            card("07", "模型回复", f"模型：{record.model or '未记录'} · {token_detail}",
+            card(f"{7 + offset:02d}", "模型回复", f"模型：{record.model or '未记录'} · {token_detail}",
                  reply_text),
             arrow(),
-            card("08", "发送与结果",
+            card(f"{8 + offset:02d}", "发送与结果",
                  f"状态：{record.status} · "
                  f"方式：{'自动发送' if record.auto_send else '人工审核'}",
                  send_text, "warning" if warning_status else "normal"),
-        ]
+        ))
         return (
             "<html><body style=\"font-family:'Microsoft YaHei UI';\">"
             "<h2 style='margin:0 0 2px 0;'>一次回复的端到端链路</h2>"
@@ -1344,6 +1420,7 @@ class CopilotWindow(QMainWindow):
         self.fallback_base_url.setText(config.fallback_base_url)
         self.fallback_model.setText(config.fallback_model)
         self.system_prompt.setPlainText(config.system_prompt)
+        self.assistant_name.setText(config.assistant_name)
         self.training_document_name = config.training_document_name
         self.training_document_text = config.training_document_text
         self._update_training_status()
@@ -1413,7 +1490,7 @@ class CopilotWindow(QMainWindow):
         for field in (
             self.base_url, self.model, self.backup_base_url, self.backup_model,
             self.fallback_base_url, self.fallback_model, self.proxy_url,
-            self.received_files_dir,
+            self.received_files_dir, self.assistant_name,
         ):
             field.textChanged.connect(schedule)
         for field in (self.api_key_input, self.backup_key_input, self.fallback_key_input):
@@ -1474,6 +1551,7 @@ class CopilotWindow(QMainWindow):
             fallback_base_url=self.fallback_base_url.text().strip(),
             fallback_model=self.fallback_model.text().strip(),
             system_prompt=self.system_prompt.toPlainText().strip() or AppConfig().system_prompt,
+            assistant_name=self.assistant_name.text().strip()[:100],
             training_document_name=self.training_document_name,
             training_document_text=self.training_document_text,
             temperature=self.temperature.value(),
@@ -1521,7 +1599,52 @@ class CopilotWindow(QMainWindow):
             proxy_url=self.proxy_url.text().strip() if self.use_proxy.isChecked() else "",
         )
 
-    def _load_prompt_template(self):
+    def _import_model_config(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入模型配置", "", f"模型配置 (*{MODEL_CONFIG_SUFFIX})",
+        )
+        if not path:
+            return
+        try:
+            model_config = load_model_config(path)
+        except Exception as error:
+            QMessageBox.warning(self, "导入失败", str(error))
+            return
+        self.base_url.setText(model_config.base_url)
+        self.model.setText(model_config.model)
+        self.backup_base_url.setText(model_config.backup_base_url)
+        self.backup_model.setText(model_config.backup_model)
+        self.fallback_base_url.setText(model_config.fallback_base_url)
+        self.fallback_model.setText(model_config.fallback_model)
+        self._append_log("模型通道", f"已导入：{model_config.name}")
+        self._save()
+
+    def _export_model_config(self):
+        name = self.model.text().strip() or "模型通道配置"
+        invalid_chars = '\\/:*?"<>|'
+        filename = "".join("_" if char in invalid_chars else char for char in name).strip()
+        default_path = str(Path.home() / f"{filename or '模型通道配置'}{MODEL_CONFIG_SUFFIX}")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出模型配置", default_path, f"模型配置 (*{MODEL_CONFIG_SUFFIX})",
+        )
+        if not path:
+            return
+        config = AppConfig(
+            base_url=self.base_url.text().strip(),
+            model=self.model.text().strip(),
+            backup_base_url=self.backup_base_url.text().strip(),
+            backup_model=self.backup_model.text().strip(),
+            fallback_base_url=self.fallback_base_url.text().strip(),
+            fallback_model=self.fallback_model.text().strip(),
+        )
+        try:
+            target = save_model_config(path, config, name)
+        except Exception as error:
+            QMessageBox.warning(self, "导出失败", str(error))
+            return
+        self._append_log("模型通道", f"已导出：{target.name}")
+
+    def _load_prompt_template(self, *_):
         text = self.prompt_template.currentData()
         if not text:
             return
@@ -1711,16 +1834,24 @@ class CopilotWindow(QMainWindow):
         self.save_timer.stop()
         self.worker.configure(self._collect_config(), self.api_keys)
         self._save(silent=True)
+        self._update_window_borders()
         self._append_log("系统", "监听已暂停" if not self.monitoring.isChecked() else "监听已继续")
+
+    def _update_window_borders(self):
+        self.window_borders.set_active(
+            self.monitoring.isChecked() and not self._session_locked
+        )
 
     def _set_instances(self, instances):
         self.instances = instances
         current = self.instance_combo.currentData()
+        self.window_borders.set_instances(instances, current)
         blocked = self.instance_combo.blockSignals(True)
         self.instance_combo.clear()
         for instance in instances:
             state = "  ·  已最小化" if instance.left <= -30000 else ""
             self.instance_combo.addItem(
+                instance_icon(self.window_borders.color_for(instance.instance_id)),
                 f"PID {instance.pid}  ·  {instance.title}  ·  {instance.width}×{instance.height}{state}",
                 instance.instance_id,
             )
@@ -1738,12 +1869,15 @@ class CopilotWindow(QMainWindow):
         if selected != self.selected_instance_id:
             self.selected_instance_id = selected
             self.worker.select_instance(selected)
+        self.window_borders.set_selected(selected)
+        self._update_window_borders()
 
     def _instance_selected(self, index):
         selected = self.instance_combo.itemData(index) if index >= 0 else ""
         if selected != self.selected_instance_id:
             self.selected_instance_id = selected
             self.worker.select_instance(selected)
+        self.window_borders.set_selected(selected)
 
     def _set_status(self, text):
         self.status.setText(text)
@@ -1877,6 +2011,7 @@ class CopilotWindow(QMainWindow):
     def closeEvent(self, event):
         self.save_timer.stop()
         self._save(silent=True)
+        self.window_borders.close()
         if self._session_notifications_registered:
             unregister_session_notifications(self.winId())
             self._session_notifications_registered = False

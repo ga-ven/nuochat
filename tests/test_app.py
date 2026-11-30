@@ -17,10 +17,13 @@ from PySide6.QtWidgets import (
 
 from nuochat import __app_name__, __exe_name__, __version__
 from nuochat.app import CopilotWindow
-from nuochat.config import AppConfig, DEFAULT_CHAT_PROMPT
+from nuochat.config import (
+    AppConfig, DEFAULT_CHAT_PROMPT, PROMPT_TEMPLATES, load_model_config,
+    save_model_config,
+)
 from nuochat.delivery import OutboundArtifact
 from nuochat.power import WTS_SESSION_LOCK
-from nuochat.stats import ActivityRecord, ActivityStore
+from nuochat.stats import ActivityRecord, ActivityStore, MediaPreview
 from nuochat.worker import ReplyDraft
 
 
@@ -139,6 +142,9 @@ class LimitsTabHarness(QMainWindow):
         self.file_delivery_enabled = self._build_file_delivery_enabled()
         self.setCentralWidget(self._limits_tab())
         self.worker = Mock()
+        self._session_locked = False
+        self.window_borders = Mock()
+        self._update_window_borders = Mock()
 
     def _reset_limits(self):
         pass
@@ -193,6 +199,21 @@ class PromptTabHarness(QMainWindow):
         self._import_training_document = Mock()
         self._remove_training_document = Mock()
         self.setCentralWidget(self._prompt_tab())
+
+
+class ChannelsTabHarness(QMainWindow):
+    _channels_tab = CopilotWindow._channels_tab
+    _import_model_config = CopilotWindow._import_model_config
+    _export_model_config = CopilotWindow._export_model_config
+
+    def __init__(self):
+        super().__init__()
+        self.api_keys = {"primary": "saved-primary", "backup": "saved-backup"}
+        self._append_log = Mock()
+        self._save = Mock()
+        self._test = Mock()
+        self._clear_key = Mock()
+        self.setCentralWidget(self._channels_tab())
 
 
 class SettingsDialogTests(unittest.TestCase):
@@ -392,12 +413,110 @@ class PromptTabTests(unittest.TestCase):
         self.window.deleteLater()
         self.app.processEvents()
 
-    def test_default_template_loads_simple_chat_prompt(self):
+    def test_assistant_name_accepts_group_nickname(self):
+        self.assertEqual(self.window.assistant_name.placeholderText(), "例如：小柚")
+        self.assertEqual(self.window.assistant_name.maxLength(), 100)
+        self.window.assistant_name.setText("我的群昵称")
+        self.assertEqual(self.window.assistant_name.text(), "我的群昵称")
+
+    def test_template_selection_loads_immediately(self):
         self.assertEqual(self.window.prompt_template.itemText(0), "默认模板")
         self.assertEqual(self.window.prompt_template.itemData(0), DEFAULT_CHAT_PROMPT)
-        self.window.system_prompt.setPlainText("其他提示词")
-        self.window.load_template_button.click()
+        self.assertFalse(any(
+            button.text() == "载入模板"
+            for button in self.window.findChildren(QPushButton)
+        ))
+        self.window.prompt_template.setCurrentIndex(1)
+        self.assertEqual(
+            self.window.system_prompt.toPlainText(),
+            PROMPT_TEMPLATES[self.window.prompt_template.currentText()],
+        )
+        self.window.prompt_template.setCurrentIndex(0)
         self.assertEqual(self.window.system_prompt.toPlainText(), DEFAULT_CHAT_PROMPT)
+
+
+class ChannelsTabTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.window = ChannelsTabHarness()
+
+    def tearDown(self):
+        self.window.close()
+        self.window.deleteLater()
+        self.app.processEvents()
+
+    def test_model_config_buttons_are_available(self):
+        self.assertEqual(self.window.import_models_button.text(), "导入模型配置")
+        self.assertEqual(self.window.export_models_button.text(), "导出模型配置")
+        self.assertIn("API Key", self.window.import_models_button.toolTip())
+        self.assertIn("API Key", self.window.export_models_button.toolTip())
+
+    def test_import_model_config_updates_channels_without_touching_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "models"
+            config = AppConfig(
+                base_url="https://primary.example/v1",
+                model="primary-model",
+                backup_base_url="https://backup.example/v1",
+                backup_model="backup-model",
+                fallback_base_url="https://fallback.example/v1",
+                fallback_model="fallback-model",
+            )
+            target = save_model_config(path, config, "测试通道")
+            self.window.api_key_input.setText("typed-primary")
+            self.window.backup_key_input.setText("typed-backup")
+            original_keys = dict(self.window.api_keys)
+            with patch("nuochat.app.QFileDialog.getOpenFileName", return_value=(str(target), "")):
+                self.window.import_models_button.click()
+            self.assertEqual(self.window.base_url.text(), config.base_url)
+            self.assertEqual(self.window.model.text(), config.model)
+            self.assertEqual(self.window.backup_base_url.text(), config.backup_base_url)
+            self.assertEqual(self.window.backup_model.text(), config.backup_model)
+            self.assertEqual(self.window.fallback_base_url.text(), config.fallback_base_url)
+            self.assertEqual(self.window.fallback_model.text(), config.fallback_model)
+            self.assertEqual(self.window.api_key_input.text(), "typed-primary")
+            self.assertEqual(self.window.backup_key_input.text(), "typed-backup")
+            self.assertEqual(self.window.api_keys, original_keys)
+            self.window._save.assert_called_once_with()
+
+    def test_export_model_config_contains_only_current_channels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "models"
+            self.window.base_url.setText("https://primary.example/v1")
+            self.window.model.setText("primary/model")
+            self.window.backup_base_url.setText("https://backup.example/v1")
+            self.window.backup_model.setText("backup-model")
+            self.window.fallback_base_url.setText("")
+            self.window.fallback_model.setText("")
+            self.window.api_key_input.setText("must-not-export")
+            with patch("nuochat.app.QFileDialog.getSaveFileName", return_value=(str(path), "")):
+                self.window.export_models_button.click()
+            target = path.with_name(path.name + ".nuochat-models.json")
+            loaded = load_model_config(target)
+            self.assertEqual(loaded.base_url, "https://primary.example/v1")
+            self.assertEqual(loaded.model, "primary/model")
+            self.assertEqual(loaded.backup_base_url, "https://backup.example/v1")
+            self.assertEqual(loaded.backup_model, "backup-model")
+            self.assertEqual(loaded.fallback_base_url, "")
+            self.assertEqual(loaded.fallback_model, "")
+            self.assertNotIn("must-not-export", target.read_text(encoding="utf-8"))
+
+    def test_invalid_model_config_does_not_change_fields_or_save(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "invalid.nuochat-models.json"
+            path.write_text("{", encoding="utf-8")
+            self.window.base_url.setText("https://keep.example/v1")
+            self.window.model.setText("keep-model")
+            with patch("nuochat.app.QFileDialog.getOpenFileName", return_value=(str(path), "")), \
+                    patch("nuochat.app.QMessageBox.warning") as warning:
+                self.window.import_models_button.click()
+            self.assertEqual(self.window.base_url.text(), "https://keep.example/v1")
+            self.assertEqual(self.window.model.text(), "keep-model")
+            self.window._save.assert_not_called()
+            warning.assert_called_once()
 
 
 class RunPolicyTests(unittest.TestCase):
@@ -570,6 +689,39 @@ class WorkflowDialogTests(unittest.TestCase):
             window.deleteLater()
             self.app.processEvents()
 
+    def test_workflow_shows_ocr_media_thumbnail_and_sender(self):
+        with tempfile.TemporaryDirectory() as directory:
+            preview_path = Path(directory) / "frame.jpg"
+            preview_path.write_bytes(b"jpeg-preview")
+            store = ActivityStore(Path(directory) / "stats.json")
+            store.add(ActivityRecord(
+                request_id="media",
+                timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
+                title="项目群（4）",
+                reply="建议回复",
+                source_text="[群成员：李四·视频画面] 课程99元",
+                status="待审核",
+                auto_send=False,
+                had_image=True,
+                recognized_text="[群成员：李四·视频画面]\n课程99元",
+                media_summary="群成员：李四·视频可见帧：课程99元",
+                media_previews=(MediaPreview(
+                    str(preview_path), "video", "李四", "课程99元",
+                ),),
+            ))
+            window = WorkflowDialogHarness(store)
+            window._open_workflow()
+            text = window.workflow_view.document().toPlainText()
+            self.assertIn("OCR 媒体采集", text)
+            self.assertIn("群成员：李四", text)
+            self.assertIn("视频可见帧", text)
+            self.assertIn("课程99元", text)
+            self.assertIn(preview_path.as_uri(), window.workflow_view.toHtml())
+            window.workflow_dialog.close()
+            window.close()
+            window.deleteLater()
+            self.app.processEvents()
+
     def test_old_record_is_marked_as_missing_instead_of_fabricated(self):
         with tempfile.TemporaryDirectory() as directory:
             store = ActivityStore(Path(directory) / "stats.json")
@@ -732,6 +884,8 @@ class LimitsTabTests(unittest.TestCase):
         with patch("nuochat.app.session_change_state", return_value=WTS_SESSION_LOCK):
             self.window.nativeEvent("windows_generic_MSG", 123)
         self.window.worker.set_session_locked.assert_called_once_with(True)
+        self.assertTrue(self.window._session_locked)
+        self.window._update_window_borders.assert_called_once_with()
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
@@ -9,6 +10,14 @@ from .config import default_config_path
 
 
 PENDING_STATUSES = {"待审核", "自动发送中", "发送失败", "发送状态不确定"}
+
+
+@dataclass(frozen=True)
+class MediaPreview:
+    path: str
+    media_type: str = "image"
+    sender: str = ""
+    recognized_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -32,6 +41,8 @@ class ActivityRecord:
     model_input: str = ""
     content_summary: str = ""
     channel_trace: str = ""
+    media_summary: str = ""
+    media_previews: tuple[MediaPreview, ...] = ()
     delivery_type: str = "text"
     artifact_summary: str = ""
 
@@ -98,6 +109,17 @@ class ActivityStore:
                     model_input=str(item.get("model_input", "")),
                     content_summary=str(item.get("content_summary", "")),
                     channel_trace=str(item.get("channel_trace", "")),
+                    media_summary=str(item.get("media_summary", "")),
+                    media_previews=tuple(
+                        MediaPreview(
+                            path=str(preview.get("path", "")),
+                            media_type=str(preview.get("media_type", "image")),
+                            sender=str(preview.get("sender", "")),
+                            recognized_text=str(preview.get("recognized_text", "")),
+                        )
+                        for preview in item.get("media_previews", [])
+                        if isinstance(preview, dict) and preview.get("path")
+                    ),
                     delivery_type=str(item.get("delivery_type", "text")),
                     artifact_summary=str(item.get("artifact_summary", "")),
                 ))
@@ -124,6 +146,29 @@ class ActivityStore:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+        self._prune_media_previews()
+
+    def _prune_media_previews(self):
+        media_dir = self.path.parent / "workflow-media"
+        if not media_dir.is_dir():
+            return
+        referenced = set()
+        for record in self._records:
+            for preview in record.media_previews:
+                if not preview.path:
+                    continue
+                try:
+                    referenced.add(Path(preview.path).resolve())
+                except OSError:
+                    continue
+        for path in media_dir.glob("*.jpg"):
+            if not re.fullmatch(r"[0-9a-f]{32}-\d+-[0-9a-f]{12}\.jpg", path.name):
+                continue
+            try:
+                if path.resolve() not in referenced:
+                    path.unlink()
+            except OSError:
+                continue
 
     def add(self, record: ActivityRecord):
         self._records = [item for item in self._records if item.request_id != record.request_id]

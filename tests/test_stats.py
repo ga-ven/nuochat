@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from nuochat.stats import PENDING_STATUSES, ActivityRecord, ActivityStore
+from nuochat.stats import PENDING_STATUSES, ActivityRecord, ActivityStore, MediaPreview
 
 
 class StatsTests(unittest.TestCase):
@@ -94,6 +94,23 @@ class StatsTests(unittest.TestCase):
             self.assertIn(summary, payload)
             self.assertNotIn("base64", payload)
 
+    def test_media_preview_metadata_persists_without_image_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stats.json"
+            store = ActivityStore(path)
+            preview = MediaPreview(
+                str(Path(directory) / "frame.jpg"), "video", "李四", "课程99元",
+            )
+            store.add(replace(
+                self.record("media"), had_image=True,
+                media_summary="群成员：李四·视频可见帧：课程99元",
+                media_previews=(preview,),
+            ))
+            record = ActivityStore(path).get("media")
+            self.assertEqual(record.media_previews, (preview,))
+            self.assertIn("课程99元", record.media_summary)
+            self.assertNotIn("base64", path.read_text(encoding="utf-8"))
+
     def test_artifact_summary_persists_and_uncertain_status_remains_pending(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "stats.json"
@@ -107,6 +124,28 @@ class StatsTests(unittest.TestCase):
             self.assertEqual(record.artifact_summary, "demo.py（7 B）")
             self.assertIn(record.status, PENDING_STATUSES)
             self.assertNotIn("1234567", path.read_text(encoding="utf-8"))
+
+    def test_pruned_records_remove_stale_media_previews(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_dir = root / "workflow-media"
+            media_dir.mkdir()
+            first = media_dir / f"{'a' * 32}-1-{'b' * 12}.jpg"
+            unrelated = media_dir / "keep.jpg"
+            first.write_bytes(b"first")
+            unrelated.write_bytes(b"keep")
+            store = ActivityStore(root / "stats.json", max_records=1)
+            store.add(replace(
+                self.record("one"), media_previews=(MediaPreview(str(first)),),
+            ))
+            second = media_dir / f"{'c' * 32}-1-{'d' * 12}.jpg"
+            second.write_bytes(b"second")
+            store.add(replace(
+                self.record("two"), media_previews=(MediaPreview(str(second)),),
+            ))
+            self.assertFalse(first.exists())
+            self.assertTrue(second.exists())
+            self.assertTrue(unrelated.exists())
 
     def test_old_records_load_without_diagnostic_fields(self):
         with tempfile.TemporaryDirectory() as directory:

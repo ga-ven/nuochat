@@ -8,9 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from nuochat.config import (
-    DEFAULT_CHAT_PROMPT, PROMPT_TEMPLATE_SUFFIX, PROMPT_TEMPLATES, AppConfig,
-    app_root, default_config_path, load_config, load_prompt_template, save_config,
-    save_prompt_template,
+    DEFAULT_CHAT_PROMPT, MAX_MODEL_CONFIG_BYTES, MODEL_CONFIG_SUFFIX,
+    PROMPT_TEMPLATE_SUFFIX, PROMPT_TEMPLATES, AppConfig, app_root,
+    default_config_path, load_config, load_model_config, load_prompt_template,
+    save_config, save_model_config, save_prompt_template,
 )
 from nuochat.secrets import SecretStore
 from nuochat.stats import default_stats_path
@@ -25,6 +26,14 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(default_stats_path(), app_root() / "stats.json")
             self.assertEqual(SecretStore().path, app_root() / "secret.bin")
 
+    def test_assistant_name_persists_and_is_length_limited(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"NUOCHAT_HOME": directory, "NUOCHAT_CONFIG": ""}):
+            save_config(replace(AppConfig(), assistant_name="  我的群昵称  "))
+            self.assertEqual(load_config().assistant_name, "我的群昵称")
+            config = AppConfig.from_dict({"assistant_name": "名" * 150})
+            self.assertEqual(len(config.assistant_name), 100)
+
     def test_storage_home_can_be_overridden(self):
         with tempfile.TemporaryDirectory() as directory:
             expected = Path(directory).resolve()
@@ -34,20 +43,89 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(default_stats_path(), expected / "stats.json")
                 self.assertEqual(SecretStore().path.parent, expected)
 
-    def test_frozen_build_uses_executable_directory(self):
+    def test_frozen_build_uses_stable_user_storage_and_migrates_legacy_files(self):
+        for folder in ("dist", "dist-v0.4.20"):
+            with self.subTest(folder=folder), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("NUOCHAT_HOME", None)
+                os.environ.pop("NUOCHAT_CONFIG", None)
+                root = Path(directory)
+                local = root / "LocalAppData"
+                os.environ["LOCALAPPDATA"] = str(local)
+                project = root / "project"
+                output = project / folder / "NuoChat.exe"
+                output.parent.mkdir(parents=True)
+                (project / "config.json").write_text("legacy-config", encoding="utf-8")
+                (project / "secret.bin").write_bytes(b"legacy-secret")
+                (project / "stats.json").write_text("legacy-stats", encoding="utf-8")
+                with patch.object(sys, "frozen", True, create=True), \
+                        patch.object(sys, "executable", str(output)):
+                    self.assertEqual(app_root(), (local / "NuoChat").resolve())
+                    self.assertEqual(default_config_path().read_text(encoding="utf-8"), "legacy-config")
+                    self.assertEqual(default_config_path().with_name("secret.bin").read_bytes(), b"legacy-secret")
+                    self.assertEqual(default_stats_path().read_text(encoding="utf-8"), "legacy-stats")
+
+    def test_frozen_build_migrates_from_sibling_version_directory(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NUOCHAT_HOME", None)
+            os.environ.pop("NUOCHAT_CONFIG", None)
             root = Path(directory)
-            executable = root / "NuoChat.exe"
-            with patch.object(sys, "frozen", True, create=True), \
-                    patch.object(sys, "executable", str(executable)):
-                self.assertEqual(app_root(), executable.parent)
-            output = root / "dist" / "NuoChat.exe"
-            output.parent.mkdir()
+            local = root / "LocalAppData"
+            os.environ["LOCALAPPDATA"] = str(local)
+            project = root / "project"
+            legacy = project / "dist-v0.4.19"
+            output = project / "dist-v0.4.20" / "NuoChat.exe"
+            legacy.mkdir(parents=True)
+            output.parent.mkdir(parents=True)
+            (legacy / "config.json").write_text("sibling-config", encoding="utf-8")
+            (legacy / "secret.bin").write_bytes(b"sibling-secret")
+            (legacy / "stats.json").write_text("sibling-stats", encoding="utf-8")
             with patch.object(sys, "frozen", True, create=True), \
                     patch.object(sys, "executable", str(output)):
-                self.assertEqual(app_root(), output.parent.parent)
+                self.assertEqual(default_config_path().read_text(encoding="utf-8"), "sibling-config")
+                self.assertEqual(default_config_path().with_name("secret.bin").read_bytes(), b"sibling-secret")
+                self.assertEqual(default_stats_path().read_text(encoding="utf-8"), "sibling-stats")
+
+    def test_frozen_build_does_not_overwrite_existing_user_storage(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NUOCHAT_HOME", None)
+            os.environ.pop("NUOCHAT_CONFIG", None)
+            root = Path(directory)
+            local = root / "LocalAppData"
+            os.environ["LOCALAPPDATA"] = str(local)
+            stable = local / "NuoChat"
+            stable.mkdir(parents=True)
+            (stable / "config.json").write_text("current-config", encoding="utf-8")
+            project = root / "project"
+            output = project / "dist" / "NuoChat.exe"
+            output.parent.mkdir(parents=True)
+            (project / "config.json").write_text("legacy-config", encoding="utf-8")
+            with patch.object(sys, "frozen", True, create=True), \
+                    patch.object(sys, "executable", str(output)):
+                self.assertEqual(default_config_path().read_text(encoding="utf-8"), "current-config")
+
+    def test_frozen_builds_share_user_storage_across_versions(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NUOCHAT_HOME", None)
+            os.environ.pop("NUOCHAT_CONFIG", None)
+            root = Path(directory)
+            os.environ["LOCALAPPDATA"] = str(root / "LocalAppData")
+            project = root / "project"
+            first = project / "dist-v0.4.19" / "NuoChat.exe"
+            second = project / "dist-v0.4.20" / "NuoChat.exe"
+            first.parent.mkdir(parents=True)
+            second.parent.mkdir(parents=True)
+            with patch.object(sys, "frozen", True, create=True), \
+                    patch.object(sys, "executable", str(first)):
+                save_config(replace(AppConfig(), model="shared-model"))
+                secret_path = SecretStore().path
+            with patch.object(sys, "frozen", True, create=True), \
+                    patch.object(sys, "executable", str(second)):
+                self.assertEqual(load_config().model, "shared-model")
+                self.assertEqual(SecretStore().path, secret_path)
 
     def test_atomic_round_trip_and_no_secret_field(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -211,8 +289,9 @@ class ConfigTests(unittest.TestCase):
 
     def test_default_chat_prompt_is_simple_and_natural(self):
         self.assertEqual(AppConfig().system_prompt, DEFAULT_CHAT_PROMPT)
+        self.assertIn("小柚", DEFAULT_CHAT_PROMPT)
         self.assertNotIn("客服", DEFAULT_CHAT_PROMPT)
-        self.assertLessEqual(len(DEFAULT_CHAT_PROMPT), 100)
+        self.assertLessEqual(len(DEFAULT_CHAT_PROMPT), 500)
 
     def test_builtin_template_is_generic(self):
         prompt = PROMPT_TEMPLATES["简洁回复"]
@@ -245,6 +324,84 @@ class ConfigTests(unittest.TestCase):
                 load_prompt_template(path)
             with self.assertRaises(ValueError):
                 save_prompt_template(path, "空模板", "")
+
+    def test_model_config_round_trip_and_no_secret_field(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "模型通道"
+            config = replace(
+                AppConfig(),
+                base_url="https://primary.example/v1",
+                model="primary-model",
+                backup_base_url="https://backup.example/v1",
+                backup_model="backup-model",
+                fallback_base_url="https://fallback.example/v1",
+                fallback_model="fallback-model",
+            )
+            target = save_model_config(path, config, "我的模型通道")
+            self.assertTrue(target.name.endswith(MODEL_CONFIG_SUFFIX))
+            loaded = load_model_config(target)
+            self.assertEqual(loaded.name, "我的模型通道")
+            applied = loaded.apply_to(replace(
+                AppConfig(), system_prompt="保留提示词", auto_send=True,
+            ))
+            self.assertEqual(applied.base_url, config.base_url)
+            self.assertEqual(applied.model, config.model)
+            self.assertEqual(applied.backup_base_url, config.backup_base_url)
+            self.assertEqual(applied.backup_model, config.backup_model)
+            self.assertEqual(applied.fallback_base_url, config.fallback_base_url)
+            self.assertEqual(applied.fallback_model, config.fallback_model)
+            self.assertEqual(applied.system_prompt, "保留提示词")
+            self.assertTrue(applied.auto_send)
+            data = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(set(data), {
+                "type", "version", "name", "base_url", "model",
+                "backup_base_url", "backup_model", "fallback_base_url", "fallback_model",
+            })
+            self.assertNotIn("api_key", data)
+
+    def test_model_config_rejects_invalid_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / f"invalid{MODEL_CONFIG_SUFFIX}"
+            path.write_text("{", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_model_config(path)
+            invalid_payloads = [
+                {"type": "other", "version": 1},
+                {
+                    "type": "nuochat-model-config", "version": 1,
+                    "base_url": "https://api.example/v1", "model": "",
+                },
+                {
+                    "type": "nuochat-model-config", "version": 1,
+                    "base_url": "not-a-url", "model": "model",
+                },
+                {
+                    "type": "nuochat-model-config", "version": 1,
+                    "base_url": "https://api.example/v1", "model": "model",
+                    "backup_base_url": "https://backup.example/v1",
+                },
+                {
+                    "type": "nuochat-model-config", "version": 1,
+                    "base_url": "https://api.example/v1", "model": "model",
+                    "api_key": "do-not-import",
+                },
+                {
+                    "type": "nuochat-model-config", "version": 1,
+                    "base_url": "https://user:password@api.example/v1", "model": "model",
+                },
+                {
+                    "type": "nuochat-model-config", "version": 1,
+                    "base_url": "https://api.example/v1?api_key=do-not-export", "model": "model",
+                },
+            ]
+            for payload in invalid_payloads:
+                with self.subTest(payload=payload):
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        load_model_config(path)
+            path.write_bytes(b"x" * (MAX_MODEL_CONFIG_BYTES + 1))
+            with self.assertRaises(ValueError):
+                load_model_config(path)
 
     def test_training_document_is_added_to_model_prompt(self):
         config = replace(

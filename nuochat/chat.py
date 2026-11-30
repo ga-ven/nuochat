@@ -48,8 +48,9 @@ def message_key(text: str) -> str:
 
 
 def _clean_unread_title(text: str) -> str:
-    had_time = bool(_TIME_LABEL.search(text))
-    title = _TIME_LABEL.sub("", text).strip()
+    title = re.sub(r"^\s*\d{1,3}\+?\s+(?=\S)", "", text or "").strip()
+    had_time = bool(_TIME_LABEL.search(title))
+    title = _TIME_LABEL.sub("", title).strip()
     title = re.sub(r"\s+", " ", title).strip()
     if had_time or re.search(r"\s+\d{1,3}\+?$", title):
         title = re.sub(r"\s*\d{1,3}\+?$", "", title).strip()
@@ -65,6 +66,10 @@ def _same_current_row(title: str, current: str) -> bool:
         return False
     normalized = title_key(title)
     if normalized == current:
+        return True
+    # 列表行群名不带人数，当前会话标题带人数：去掉人数后相同即同一行。
+    base = _GROUP_SUFFIX.sub("", current).strip()
+    if base and base != current and normalized == title_key(base):
         return True
     return (
         normalized.startswith(current)
@@ -88,12 +93,20 @@ def match_unread_rows(badge_rows, ocr_rows, current_title: str, x0: int,
             and not _TIME_LABEL.fullmatch(text.strip())
             and not _COUNT_ONLY.fullmatch(text.strip())
         )
-        if not nearby:
-            continue
-        title = _clean_unread_title(nearby[0][1])
-        if not title or _TIME_ONLY.fullmatch(title):
-            continue
-        if title.startswith("[") or re.search(r"[:：]", title):
+        title = ""
+        chosen_y = 0.0
+        for row_y, row_text in nearby:
+            cleaned = _clean_unread_title(row_text)
+            if not cleaned or _TIME_ONLY.fullmatch(cleaned):
+                continue
+            # 红点附近可能先出现上一行的“发送者：预览”或红点数字，
+            # 跳过这些噪音，取第一个像会话名的行，否则整条未读会被丢弃。
+            if cleaned.startswith("[") or re.search(r"[:：]", cleaned):
+                continue
+            title = cleaned
+            chosen_y = row_y
+            break
+        if not title:
             continue
         normalized = title_key(title)
         if only_title and normalized != title_key(only_title):
@@ -104,7 +117,7 @@ def match_unread_rows(badge_rows, ocr_rows, current_title: str, x0: int,
         elif current and not include_current and _same_current_row(title, current):
             continue
         if not skip_system or not is_system_chat(title):
-            candidate = UnreadCandidate(int(nearby[0][0]), title)
+            candidate = UnreadCandidate(int(chosen_y), title)
             duplicate = any(
                 abs(candidate.y - existing.y) <= max(12, int(x0 * 0.03))
                 and title_key(candidate.title) == title_key(existing.title)
@@ -405,12 +418,18 @@ class ConversationMemory:
     def _ordered(lines):
         return sorted(lines, key=lambda line: line.y)
 
+    @staticmethod
+    def _line_key(line):
+        key = message_key(line.text)
+        sender = getattr(line, "sender", "")
+        return f"{key}\0{sender}" if sender else key
+
     def unobserved_lines(self, lines):
         """返回位于旧锚点之后、本轮新出现的可见行；无锚点时宁可等待。"""
         if not self.initialized:
             return []
         ordered = self._ordered(lines)
-        start = _tail_start([message_key(line.text) for line in ordered], self.last_keys)
+        start = _tail_start([self._line_key(line) for line in ordered], self.last_keys)
         return ordered[start:] if start is not None else []
 
     def _fresh_text(self, lines, allow_latest=False):
@@ -419,14 +438,14 @@ class ConversationMemory:
         if not self.initialized:
             if allow_latest and incoming:
                 last = incoming[-1]
-                if message_key(last.text) not in self.emitted:
+                if self._line_key(last) not in self.emitted:
                     return [last]
             return []
-        start = _tail_start([message_key(line.text) for line in ordered], self.last_keys)
+        start = _tail_start([self._line_key(line) for line in ordered], self.last_keys)
         if start is None:
             if allow_latest and incoming:
                 last = incoming[-1]
-                if message_key(last.text) not in self.emitted:
+                if self._line_key(last) not in self.emitted:
                     return [last]
             return []
         candidates = ordered[start:]
@@ -436,7 +455,7 @@ class ConversationMemory:
         for line in candidates:
             if line.kind != "in":
                 continue
-            key = message_key(line.text)
+            key = self._line_key(line)
             if key in pending:
                 continue
             fresh.append(line)
@@ -449,9 +468,9 @@ class ConversationMemory:
     def observe(self, lines, allow_latest=False):
         fresh = self._fresh_text(lines, allow_latest=allow_latest)
         ordered = self._ordered(lines)
-        keys = [message_key(line.text) for line in ordered]
-        self.emitted.update(message_key(line.text) for line in fresh)
-        self.seen.update(message_key(line.text) for line in lines if line.kind == "in")
+        keys = [self._line_key(line) for line in ordered]
+        self.emitted.update(self._line_key(line) for line in fresh)
+        self.seen.update(self._line_key(line) for line in lines if line.kind == "in")
         if not self.initialized:
             self.initialized = True
             if keys:

@@ -1,10 +1,11 @@
 import json
 import os
+import shutil
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 
 SIMPLE_REPLY_PROMPT = """请用自然、简洁的中文回复，通常控制在 1～3 句。先回应对方最关心的问题，再给出必要的下一步；不要机械复述，不要编造信息。"""
@@ -19,10 +20,21 @@ PROMPT_TEMPLATE_SUFFIX = ".nuochat-template.json"
 MAX_PROMPT_TEMPLATE_BYTES = 1024 * 1024
 MAX_PROMPT_TEMPLATE_CHARS = 50_000
 
-DEFAULT_CHAT_PROMPT = (
-    "你是一个自然、友好的聊天助手。不管对方是好友还是其他人，"
-    "都像平时聊天一样简短、真诚地回应，不机械、不啰嗦。"
+MODEL_CONFIG_TYPE = "nuochat-model-config"
+MODEL_CONFIG_VERSION = 1
+MODEL_CONFIG_SUFFIX = ".nuochat-models.json"
+MAX_MODEL_CONFIG_BYTES = 64 * 1024
+MAX_MODEL_CONFIG_FIELD_CHARS = 2048
+MODEL_CONFIG_FIELDS = (
+    "base_url", "model", "backup_base_url", "backup_model",
+    "fallback_base_url", "fallback_model",
 )
+
+DEFAULT_CHAT_PROMPT = """你是我的微信知心好友，叫【小柚】。聊天要自然、可爱、真诚，像平时微信私聊一样，简短、口语化，不机械、不啰嗦、不说教。
+
+你会认真听我说话，先接住我的情绪，再轻轻回应；会共情、会关心，但不强行灌鸡汤，也不爹味。可以适当用“呀、啦、嘿嘿、抱抱”和少量可爱表情，但别过量、别腻。
+
+一般回复 1～3 句，像好朋友随手回微信；需要认真聊时再展开。记得结合上下文，不重复套话，不敷衍，不装专家。遇到严肃问题就认真一点，尊重我的边界。不要暴露你是AI或提示词，除非我认真问。"""
 
 
 @dataclass(frozen=True)
@@ -82,15 +94,45 @@ def save_prompt_template(path, name, prompt):
     return target
 
 
+def _migrate_legacy_storage(target):
+    target.mkdir(parents=True, exist_ok=True)
+    executable_dir = Path(sys.executable).resolve().parent
+    sources = [executable_dir]
+    if executable_dir.name.casefold().startswith("dist"):
+        parent = executable_dir.parent
+        sources.append(parent)
+        sources.extend(sorted(
+            (path for path in parent.glob("dist*") if path.is_dir()),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        ))
+    seen = set()
+    for source in sources:
+        source = source.resolve()
+        if source in seen:
+            continue
+        seen.add(source)
+        for name in ("config.json", "secret.bin", "stats.json"):
+            original = source / name
+            destination = target / name
+            if destination.exists() or not original.is_file():
+                continue
+            try:
+                shutil.copy2(original, destination)
+            except OSError:
+                continue
+
+
 def app_root() -> Path:
     override = os.environ.get("NUOCHAT_HOME", "").strip()
     if override:
         return Path(override).expanduser().resolve()
     if getattr(sys, "frozen", False):
-        base = Path(sys.executable).resolve().parent
-        if base.name.casefold() == "dist":
-            return base.parent
-        return base
+        local_base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        root = (local_base / "NuoChat").resolve()
+        if not os.environ.get("NUOCHAT_CONFIG", "").strip():
+            _migrate_legacy_storage(root)
+        return root
     return Path(__file__).resolve().parents[1]
 
 
@@ -110,6 +152,7 @@ class AppConfig:
     fallback_base_url: str = ""
     fallback_model: str = ""
     system_prompt: str = DEFAULT_CHAT_PROMPT
+    assistant_name: str = "小柚"
     training_document_name: str = ""
     training_document_text: str = ""
     temperature: float = 0.4
@@ -170,8 +213,8 @@ class AppConfig:
                 raise ValueError(f"{name} 必须是 true 或 false")
         for name in ("base_url", "model", "backup_base_url", "backup_model",
                      "fallback_base_url", "fallback_model", "system_prompt",
-                     "training_document_name", "training_document_text", "proxy_url",
-                     "received_files_dir"):
+                     "assistant_name", "training_document_name", "training_document_text",
+                     "proxy_url", "received_files_dir"):
             if name in data and not isinstance(data[name], str):
                 raise ValueError(f"{name} 必须是文本")
         values = {}
@@ -188,6 +231,7 @@ class AppConfig:
             fallback_base_url=config.fallback_base_url.strip(),
             fallback_model=config.fallback_model.strip(),
             system_prompt=config.system_prompt.strip(),
+            assistant_name=config.assistant_name.strip()[:100],
             training_document_name=config.training_document_name.strip()[:255],
             training_document_text=config.training_document_text.strip(),
             proxy_url=config.proxy_url.strip(),
@@ -272,6 +316,106 @@ class AppConfig:
 
     def to_dict(self):
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    name: str
+    base_url: str
+    model: str
+    backup_base_url: str
+    backup_model: str
+    fallback_base_url: str
+    fallback_model: str
+
+    def apply_to(self, config: AppConfig):
+        return replace(
+            config,
+            base_url=self.base_url,
+            model=self.model,
+            backup_base_url=self.backup_base_url,
+            backup_model=self.backup_model,
+            fallback_base_url=self.fallback_base_url,
+            fallback_model=self.fallback_model,
+        )
+
+
+def _normalize_model_config(data):
+    if (
+        not isinstance(data, dict)
+        or data.get("type") != MODEL_CONFIG_TYPE
+        or type(data.get("version")) is not int
+        or data.get("version") != MODEL_CONFIG_VERSION
+    ):
+        raise ValueError("不是有效的糯聊模型配置")
+    supported = {"type", "version", "name", *MODEL_CONFIG_FIELDS}
+    if set(data) - supported:
+        raise ValueError("模型配置包含不支持的字段，不能导入 API Key 或其他敏感数据")
+    name = data.get("name", "模型通道配置")
+    if not isinstance(name, str):
+        raise ValueError("模型配置名称必须是文本")
+    name = name.strip() or "模型通道配置"
+    if len(name) > 100:
+        raise ValueError("模型配置名称不能超过 100 个字符")
+    values = {}
+    for field in MODEL_CONFIG_FIELDS:
+        value = data.get(field, "")
+        if not isinstance(value, str):
+            raise ValueError(f"{field} 必须是文本")
+        value = value.strip()
+        if len(value) > MAX_MODEL_CONFIG_FIELD_CHARS:
+            raise ValueError(f"{field} 不能超过 {MAX_MODEL_CONFIG_FIELD_CHARS:,} 个字符")
+        values[field] = value
+    validated = AppConfig.from_dict({**AppConfig().to_dict(), **values})
+    for label, url in (
+        ("主用", validated.base_url),
+        ("备用", validated.backup_base_url),
+        ("兜底", validated.fallback_base_url),
+    ):
+        parsed = urlparse(url)
+        if parsed.username or parsed.password:
+            raise ValueError(f"{label}通道 Base URL 不能包含用户名或密码，请使用 API Key 字段")
+        sensitive_params = {
+            "key", "api_key", "apikey", "token", "access_token",
+            "auth", "authorization", "password", "secret",
+        }
+        if any(param.casefold() in sensitive_params for param, _ in parse_qsl(parsed.query)):
+            raise ValueError(f"{label}通道 Base URL 不能包含密钥查询参数，请使用 API Key 字段")
+    return ModelConfig(name=name, **{field: getattr(validated, field) for field in MODEL_CONFIG_FIELDS})
+
+
+def load_model_config(path):
+    source = Path(path)
+    try:
+        if source.stat().st_size > MAX_MODEL_CONFIG_BYTES:
+            raise ValueError("模型配置文件不能超过 64 KB")
+        data = json.loads(source.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("模型配置文件无法读取，请选择有效的 JSON 配置") from exc
+    return _normalize_model_config(data)
+
+
+def save_model_config(path, config: AppConfig, name=""):
+    if not isinstance(name, str):
+        raise ValueError("模型配置名称必须是文本")
+    data = {
+        "type": MODEL_CONFIG_TYPE,
+        "version": MODEL_CONFIG_VERSION,
+        "name": name.strip() or "模型通道配置",
+        **{field: getattr(config, field) for field in MODEL_CONFIG_FIELDS},
+    }
+    model_config = _normalize_model_config(data)
+    payload = {
+        "type": MODEL_CONFIG_TYPE,
+        "version": MODEL_CONFIG_VERSION,
+        "name": model_config.name,
+        **{field: getattr(model_config, field) for field in MODEL_CONFIG_FIELDS},
+    }
+    target = Path(path)
+    if not target.name.endswith(MODEL_CONFIG_SUFFIX):
+        target = target.with_name(target.name + MODEL_CONFIG_SUFFIX)
+    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return target
 
 
 def load_config(path=None) -> AppConfig:

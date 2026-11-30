@@ -90,6 +90,30 @@ class EngineTests(unittest.TestCase):
         self.assertIn("图片 base64 已省略 · image/png", preview)
         self.assertNotIn(base64.b64encode(b"image-bytes").decode("ascii"), preview)
 
+    def test_group_messages_and_media_keep_sender_identity(self):
+        image = ChatImage(
+            "in", 30, b"image-bytes", media_type="video",
+            recognized_text="课程99元", sender="李四",
+        )
+        messages = build_model_messages(
+            "项目群（4）",
+            [MessageLine("in", "@小柚 在吗", 20, sender="李四")],
+            AppConfig(), images=[image],
+        )
+        self.assertIn("不要把所有 incoming 消息都当成同一个客户", messages[0]["content"])
+        self.assertEqual(messages[1]["content"], "【群成员：李四】@小柚 在吗")
+        self.assertIn("群成员：李四发来的视频可见帧", messages[2]["content"][0]["text"])
+        self.assertIn("课程99元", messages[2]["content"][0]["text"])
+
+    def test_group_outgoing_media_is_labelled_as_assistant_history(self):
+        image = ChatImage("out", 30, b"outgoing-image")
+        messages = build_model_messages(
+            "项目群（4）", [], AppConfig(), images=[image],
+        )
+        label = messages[-1]["content"][0]["text"]
+        self.assertIn("我方/助手历史聊天图片", label)
+        self.assertNotIn("群成员（发送者未识别）", label)
+
     def test_external_content_is_a_bounded_untrusted_reference(self):
         reference = ContentReference(
             "link", "课程说明", "先确认年级，再安排试听。",
@@ -175,6 +199,19 @@ class EngineTests(unittest.TestCase):
         expected = "data:image/png;base64," + base64.b64encode(b"image-bytes").decode("ascii")
         self.assertEqual(content[1]["image_url"]["url"], expected)
         self.assertNotIn("secret", json.dumps(captured["body"]))
+
+    def test_video_frame_prompt_requests_visible_text_without_claiming_full_video(self):
+        image = ChatImage(
+            "in", 20, b"video-frame", media_type="video", recognized_text="课程99元",
+        )
+        messages = build_model_messages(
+            "客户甲", [MessageLine("in", "[视频]", 10)], AppConfig(), images=[image],
+        )
+        self.assertIn("视频封面", messages[0]["content"])
+        self.assertIn("不要声称看过全部内容", messages[0]["content"])
+        content = messages[-1]["content"]
+        self.assertIn("本机 OCR 识别到：课程99元", content[0]["text"])
+        self.assertEqual(content[1]["type"], "image_url")
 
     def test_missing_key(self):
         with self.assertRaises(RuntimeError):

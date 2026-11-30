@@ -60,6 +60,30 @@ class ChatTests(unittest.TestCase):
         )
         self.assertEqual([item.title for item in candidates], [rows[0][1]])
 
+    def test_unread_matching_skips_preview_with_colon_above_title(self):
+        rows = [(312, "Tiger：[视频号]刘益宁3191的动态"), (354, "Gaven")]
+        candidates = match_unread_rows([353], rows, "心平气和,福蕴孙家(9)", 300)
+        self.assertEqual([(c.y, c.title) for c in candidates], [(354, "Gaven")])
+
+    def test_unread_matching_skips_badge_digit_near_title(self):
+        rows = [(99, "3"), (112, "Gaven：[链接]美股要通宵了"), (130, "Gaven")]
+        candidates = match_unread_rows([105], rows, "心平气和,福蕴孙家(9)", 300)
+        self.assertEqual([(c.y, c.title) for c in candidates], [(130, "Gaven")])
+
+    def test_unread_matching_treats_suffixless_list_group_as_current_chat(self):
+        rows = [(100, "事业编+公务员+名校生+爸爸")]
+        self.assertEqual(
+            match_unread_rows([100], rows, "事业编+公务员+名校生+爸爸（6）", 300),
+            [],
+        )
+        candidates = match_unread_rows(
+            [100], rows, "事业编+公务员+名校生+爸爸（6）", 300,
+            include_current=True,
+        )
+        self.assertEqual(
+            [item.title for item in candidates], ["事业编+公务员+名校生+爸爸"],
+        )
+
     def test_unread_matching_finds_test_chat_from_similarly_named_current_chat(self):
         rows = [(100, TEST_CHAT_TITLE), (200, "文件传输助手测试")]
         candidates = match_unread_rows(
@@ -99,6 +123,11 @@ class ChatTests(unittest.TestCase):
         rows = [(200, "1"), (205, "客户甲今天10:24")]
         candidates = match_unread_rows([204], rows, "", 300)
         self.assertEqual([item.title for item in candidates], ["客户甲"])
+
+    def test_unread_matching_strips_leading_badge_count_merged_with_title(self):
+        rows = [(200, "1 Gaven"), (205, "最新消息预览")]
+        candidates = match_unread_rows([204], rows, "", 300)
+        self.assertEqual([item.title for item in candidates], ["Gaven"])
 
     def test_unread_matching_deduplicates_same_badge_row(self):
         rows = [(200, "deep breath08:14"), (205, "最新消息预览")]
@@ -248,6 +277,16 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(memory.preview([first, repeated]), [repeated])
         self.assertEqual(memory.observe([first, repeated]), [repeated])
         self.assertEqual(memory.preview([first, repeated]), [])
+
+    def test_memory_keeps_same_text_from_different_group_senders(self):
+        memory = ConversationMemory()
+        first = MessageLine("in", "好的", 20, sender="张三")
+        memory.observe([first])
+        second = MessageLine("in", "好的", 30, sender="李四")
+        duplicate = MessageLine("in", "好的", 40, sender="李四")
+        self.assertEqual(memory.preview([first, second, duplicate]), [second])
+        self.assertEqual(memory.observe([first, second, duplicate]), [second])
+        self.assertEqual(memory.preview([first, second, duplicate]), [])
 
     def test_image_memory_detects_consecutive_identical_incoming_images(self):
         memory = ConversationMemory()

@@ -388,6 +388,40 @@ def _unread_component_centers(mask, minimum_side, maximum_side, minimum_area,
     return centers
 
 
+def _numbered_avatar_unread_centers(frame, x0):
+    _, width = frame.shape[:2]
+    left = max(0, int(x0 * 0.24))
+    right = min(width, int(x0 * 0.50))
+    if right <= left:
+        return []
+    minimum_side = max(6, int(x0 * 0.025))
+    maximum_side = max(minimum_side + 1, int(x0 * 0.075))
+    contours, hierarchy = cv2.findContours(
+        _red_mask(frame[:, left:right]), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE,
+    )
+    if hierarchy is None:
+        return []
+    centers = []
+    for index, contour in enumerate(contours):
+        if hierarchy[0][index][3] != -1:
+            continue
+        _, y, box_width, box_height = cv2.boundingRect(contour)
+        area = cv2.contourArea(contour)
+        if not (minimum_side <= box_width <= maximum_side
+                and minimum_side <= box_height <= maximum_side
+                and 0.75 <= box_width / box_height <= 1.33
+                and area >= box_width * box_height * 0.45):
+            continue
+        hole_area = 0.0
+        child = hierarchy[0][index][2]
+        while child != -1:
+            hole_area += cv2.contourArea(contours[child])
+            child = hierarchy[0][child][0]
+        if max(2.0, area * 0.04) <= hole_area <= area * 0.55:
+            centers.append(int(y + box_height // 2))
+    return centers
+
+
 def find_unread_rows(frame, x0, band=170):
     if frame is None or x0 <= 4:
         return []
@@ -395,7 +429,7 @@ def find_unread_rows(frame, x0, band=170):
     if height <= 0 or width <= 0:
         return []
     x0 = int(x0)
-    scan_band = max(band, int(x0 * 0.32))
+    scan_band = max(1, min(max(band, int(x0 * 0.32)), int(x0 * 0.30)))
     start = max(0, x0 - scan_band)
     end = min(width, x0 - 4)
     minimum_side = max(4, int(x0 * 0.012))
@@ -411,7 +445,10 @@ def find_unread_rows(frame, x0, band=170):
             minimum_fill=0.42, minimum_aspect=0.55, maximum_aspect=2.2,
         ))
 
-    # 免打扰群聊的灰色未读点也在会话行最右侧；头像里的灰/红细节不算未读。
+    # 群未读数字红标贴在头像右上角，不在会话行最右侧。
+    centers.extend(_numbered_avatar_unread_centers(frame, x0))
+
+    # 免打扰群聊的灰色未读点也在会话行最右侧；普通头像细节不算未读。
     if end > start:
         rgb = frame[:, start:end].astype(np.int16)
         spread = rgb.max(axis=2) - rgb.min(axis=2)
@@ -433,6 +470,35 @@ def find_unread_rows(frame, x0, band=170):
         if not unique or center - unique[-1] > deduplicate:
             unique.append(center)
     return unique
+
+
+def is_selected_row(frame, y, x0):
+    if frame is None or x0 <= 4:
+        return False
+    height, width = frame.shape[:2]
+    center = int(y)
+    if height <= 0 or width <= 0 or not 0 <= center < height:
+        return False
+    half_height = max(8, int(x0 * 0.025))
+    left = max(0, int(x0 * 0.70))
+    right = min(width, int(x0) - 4)
+    top = max(0, center - half_height)
+    bottom = min(height, center + half_height + 1)
+    if right <= left or bottom <= top:
+        return False
+    # 只采样会话行右侧背景，避开头像和红色未读标记。
+    sample = frame[top:bottom, left:right:2].reshape(-1, 3)
+    if sample.size == 0:
+        return False
+    quantized = (sample // 16) * 16
+    colors, counts = np.unique(quantized, axis=0, return_counts=True)
+    index = int(counts.argmax())
+    red, green, blue = (int(value) for value in colors[index])
+    return (
+        float(counts[index]) / len(sample) >= 0.45
+        and green >= 80
+        and green - max(red, blue) >= 18
+    )
 
 
 def wait_for_frame(hwnd, attempts=3, delay=0.12):

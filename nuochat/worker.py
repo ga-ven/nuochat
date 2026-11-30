@@ -7,6 +7,7 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
@@ -16,7 +17,7 @@ from .chat import (
     TEST_CHAT_TITLE, ConversationStore, is_group_title, is_system_chat, is_test_chat,
     match_unread_rows, split_reply_chunks, title_key,
 )
-from .config import AppConfig
+from .config import AppConfig, default_config_path
 from .content import (
     ContentReference, ContentResolver, FILE_DOWNLOAD_STABLE_SECONDS,
     extract_file_hint, is_article_card, is_file_card,
@@ -29,7 +30,14 @@ from .engine import LLMClient, LLMError, build_model_messages, format_model_inpu
 from .ocr import WeChatOCR
 from .power import set_sleep_inhibition
 from .safety import ReplyGuard
-from .stats import ActivityRecord
+from .stats import ActivityRecord, MediaPreview
+
+
+_GROUP_ID_SUFFIX = re.compile(r"[（(]\s*(\d+)\s*[)）]\s*$")
+_RECIPIENT_PUNCTUATION = str.maketrans({
+    "，": ",", "。": ".", "！": "!", "？": "?", "；": ";", "：": ":",
+})
+_RECIPIENT_DECORATION = re.compile(r"[★☆✦✧●•]+\s*$")
 
 
 @dataclass(frozen=True)
@@ -42,6 +50,7 @@ class ReplyDraft:
     artifacts: tuple[OutboundArtifact, ...] = ()
     next_step: int = 0
     uncertain_step: int = -1
+    at_target: str = ""
 
     @property
     def steps(self):
@@ -60,15 +69,97 @@ class ArtifactVerificationError(RuntimeError):
     pass
 
 
-def _format_recognized_messages(lines, images=None):
+def _message_sender_label(line, group=False):
+    if line.kind == "out":
+        return "我方/助手"
+    if line.sender:
+        return f"群成员：{line.sender}"
+    return "群成员（发送者未识别）" if group else "客户/用户"
+
+
+def _image_sender_label(image, group=False):
+    if image.kind == "out":
+        return "我方/助手" if group else "我方"
+    if image.sender:
+        return f"群成员：{image.sender}"
+    return "群成员（发送者未识别）" if group else "客户"
+
+
+def _format_recognized_messages(lines, images=None, group=False):
     entries = []
     for line in lines:
-        label = "我方/助手" if line.kind == "out" else "客户/用户"
-        entries.append(f"[{label}] y={float(line.y):.1f}\n{line.text}")
+        label = _message_sender_label(line, group)
+        entries.append((float(line.y), f"[{label}] y={float(line.y):.1f}\n{line.text}"))
     for image in images or []:
-        label = "我方图片" if image.kind == "out" else "客户图片"
-        entries.append(f"[{label}] y={float(image.y):.1f} · {len(image.data):,} bytes")
-    return "\n\n".join(entries) if entries else "本轮未识别到文字或图片消息"
+        media_label = "视频画面" if image.media_type == "video" else "图片"
+        sender_label = _image_sender_label(image, group)
+        label = (f"{sender_label}·{media_label}" if group or image.sender
+                 else f"{sender_label}{media_label}")
+        detail = image.recognized_text.strip() or "未识别到图中文字"
+        entries.append((float(image.y), f"[{label}] y={float(image.y):.1f}\n{detail}"))
+    ordered = [text for _, text in sorted(entries, key=lambda item: item[0])]
+    return "\n\n".join(ordered) if ordered else "本轮未识别到文字或图片消息"
+
+
+def _format_media_summary(images=None, group=False):
+    entries = []
+    for index, image in enumerate(images or [], 1):
+        media_label = "视频可见帧" if image.media_type == "video" else "聊天图片"
+        label = f"{_image_sender_label(image, group)}·{media_label}"
+        detail = image.recognized_text.strip() or "本机 OCR 未识别到文字"
+        entries.append(f"{index}. {label}：{detail}")
+    return "\n".join(entries)
+
+
+def _save_media_previews(request_id, images):
+    if not images:
+        return ()
+    root = default_config_path().parent / "workflow-media"
+    root.mkdir(parents=True, exist_ok=True)
+    previews = []
+    for index, image in enumerate(images, 1):
+        digest = hashlib.sha1(image.data).hexdigest()[:12]
+        path = root / f"{request_id}-{index}-{digest}.jpg"
+        path.write_bytes(image.data)
+        previews.append(MediaPreview(
+            str(path), image.media_type, image.sender, image.recognized_text,
+        ))
+    return tuple(previews)
+
+
+def _group_at_target(title, lines, assistant_name):
+    if not is_group_title(title) or not assistant_name:
+        return ""
+    name = re.sub(r"\s+", "", assistant_name)
+    if not name:
+        return ""
+    # OCR 常把“@小柚 你好”读成“@小柚你好”，因此名字后紧跟汉字也算提及。
+    pattern = re.compile(
+        rf"@\s*{re.escape(name)}(?=\s|$|[，。！？!?、；;：:)）\]】\u3400-\u9fff])"
+    )
+    for line in reversed(lines):
+        if line.kind != "in" or not line.sender:
+            continue
+        if pattern.search(line.text.replace("＠", "@")):
+            return line.sender
+    return ""
+
+
+def _associate_image_senders(images, lines):
+    updated = []
+    for image in images:
+        sender = ""
+        if image.kind == "in":
+            preceding = [
+                line for line in lines
+                if line.kind == "in" and line.y <= image.y + 2
+            ]
+            if preceding:
+                nearest = max(preceding, key=lambda line: line.y)
+                if image.y - nearest.y <= 60:
+                    sender = nearest.sender
+        updated.append(replace(image, sender=sender))
+    return updated
 
 
 def _format_content_references(references=None):
@@ -199,33 +290,50 @@ class CopilotWorker(QObject):
             raise LLMError("请先在设置中至少配置一个可用的大模型通道")
         failures = []
         trace = []
-        for slot, label, config, api_key in chain:
-            try:
-                kwargs = {"images": images}
-                if references:
-                    kwargs["references"] = references
-                result = self.llm.generate_with_usage(
-                    title, lines, config, api_key, **kwargs,
+        retry_text = bool(images)
+        while True:
+            degraded = bool(images) and not retry_text
+            round_errors = []
+            for slot, label, config, api_key in chain:
+                try:
+                    kwargs = {"images": images if retry_text else None}
+                    if references:
+                        kwargs["references"] = references
+                    result = self.llm.generate_with_usage(
+                        title, lines, config, api_key, **kwargs,
+                    )
+                except Exception as error:
+                    round_errors.append(error)
+                    failures.append(f"{label}通道（{type(error).__name__}）")
+                    suffix = " · 纯文字" if degraded else ""
+                    trace.append(f"{label}：失败（{type(error).__name__}）{suffix}")
+                    self.signals.log.emit(
+                        "错误", f"{title}：{label}通道请求失败（{type(error).__name__}）")
+                    continue
+                text = (result.text or "").strip()
+                if not text:
+                    failures.append(f"{label}通道（空回复）")
+                    suffix = " · 纯文字" if degraded else ""
+                    trace.append(f"{label}：空回复{suffix}")
+                    self.signals.log.emit("错误", f"{title}：{label}通道返回了空回复")
+                    continue
+                suffix = " · 纯文字" if degraded else ""
+                trace.append(f"{label}：成功（{result.model or config.model}）{suffix}")
+                if slot != "primary":
+                    self.signals.log.emit("模型", f"{title}：已切换到{label}通道")
+                return replace(
+                    result, text=text, model=result.model or config.model,
+                    channel_trace="\n".join(trace),
                 )
-            except Exception as error:
-                failures.append(f"{label}通道（{type(error).__name__}）")
-                trace.append(f"{label}：失败（{type(error).__name__}）")
-                self.signals.log.emit(
-                    "错误", f"{title}：{label}通道请求失败（{type(error).__name__}）")
+            if retry_text and any(
+                getattr(error, "status_code", None) in {400, 404, 415, 422}
+                for error in round_errors
+            ):
+                retry_text = False
+                trace.append("图片输入不被接受：降级为纯文字重试")
+                self.signals.log.emit("模型", f"{title}：图片输入不被接受，已降级为纯文字重试")
                 continue
-            text = (result.text or "").strip()
-            if not text:
-                failures.append(f"{label}通道（空回复）")
-                trace.append(f"{label}：空回复")
-                self.signals.log.emit("错误", f"{title}：{label}通道返回了空回复")
-                continue
-            trace.append(f"{label}：成功（{result.model or config.model}）")
-            if slot != "primary":
-                self.signals.log.emit("模型", f"{title}：已切换到{label}通道")
-            return replace(
-                result, text=text, model=result.model or config.model,
-                channel_trace="\n".join(trace),
-            )
+            break
         error = LLMError("所有通道均失败：" + "，".join(failures))
         error.channel_trace = "\n".join(trace)
         raise error
@@ -400,14 +508,105 @@ class CopilotWorker(QObject):
 
     @staticmethod
     def _normalize_recipient_title(value):
-        return title_key(value)
+        title = title_key(value).translate(_RECIPIENT_PUNCTUATION)
+        title = _RECIPIENT_DECORATION.sub("", title).strip()
+        suffix = _GROUP_ID_SUFFIX.search(title)
+        if suffix:
+            title = title[:suffix.start()] + f"({suffix.group(1)})"
+        return title
 
     def _valid_title(self, candidate, actual):
         if self.config.test_mode:
             return is_test_chat(candidate) and is_test_chat(actual)
         wanted = self._normalize_recipient_title(candidate)
         found = self._normalize_recipient_title(actual)
-        return bool(wanted and found and wanted == found)
+        if wanted and wanted == found:
+            return True
+        if not wanted or not found:
+            return False
+        if re.search(r"(?:…+|\.{3,})\s*$", candidate or "") \
+                and found.startswith(wanted):
+            found_suffix = _GROUP_ID_SUFFIX.search(found)
+            if not found_suffix:
+                return True
+            found_base = found[:found_suffix.start()]
+            return len(found_base) - len(wanted) >= 2
+        wanted_suffix = _GROUP_ID_SUFFIX.search(title_key(candidate))
+        found_suffix = _GROUP_ID_SUFFIX.search(found)
+        if wanted_suffix or not found_suffix or len(wanted) < 4:
+            return False
+        found_base = found[:found_suffix.start()]
+        # 微信会话列表里的群名通常不带人数，聊天区标题才带“（6）”；
+        # 此时去掉人数后缀后必须视为同一会话，否则群未读永远校验不过。
+        if found_base == wanted:
+            return True
+        return found_base.startswith(wanted) and len(found_base) - len(wanted) >= 2
+
+    @staticmethod
+    def _body_digest(frame, area):
+        height, width = frame.shape[:2]
+        top = max(0, min(height, int(area.y_top)))
+        bottom = max(top, min(height, int(area.y_in)))
+        left = max(0, min(width, int(area.x0)))
+        right = max(left, min(width, int(area.x1)))
+        return hashlib.sha1(frame[top:bottom, left:right].tobytes()).digest()
+
+    def _wait_conversation_loaded(self, instance_id, candidate, baseline, area):
+        # 点选会话后微信先刷新标题栏、消息区仍停留在旧会话；必须等消息区
+        # 重绘并稳定后再读取，否则会把旧会话内容记到新会话名下。轮询只比
+        # 裁剪图哈希（抓帧很便宜），标题 OCR 只在内容稳定后复核一次。
+        deadline = time.monotonic() + 3.0
+        stable = None
+        streak = 0
+        while time.monotonic() < deadline:
+            time.sleep(0.10)
+            try:
+                instance, frame, _ = self._snapshot(instance_id)
+            except RuntimeError:
+                return None
+            body = self._body_digest(frame, area)
+            if body == baseline:
+                stable, streak = None, 0
+                continue
+            if body == stable:
+                streak += 1
+                if streak >= 2:
+                    actual = self._get_ocr().title(frame, area)
+                    if not self._valid_title(candidate.title, actual):
+                        return None
+                    return instance, frame, area, actual
+            else:
+                stable, streak = body, 0
+        return None
+
+    def _open_unread_candidate(self, instance_id, candidate, previous_frame,
+                               previous_title=""):
+        expect_change = bool(previous_title) and not self._valid_title(
+            candidate.title, previous_title)
+        baseline = None
+        for attempt in range(8):
+            if attempt == 0:
+                instance, frame, area = self._snapshot(
+                    instance_id, previous_frame=previous_frame,
+                )
+            else:
+                instance, frame, area = self._snapshot(instance_id)
+            actual = self._get_ocr().title(frame, area)
+            if self._valid_title(candidate.title, actual):
+                if expect_change and baseline is None and previous_frame is not None:
+                    baseline = self._body_digest(previous_frame, area)
+                if baseline is None:
+                    return instance, frame, area, actual, ""
+                loaded = self._wait_conversation_loaded(
+                    instance_id, candidate, baseline, area,
+                )
+                if loaded is None:
+                    return None, frame, area, actual, "content"
+                instance, frame, area, actual = loaded
+                return instance, frame, area, actual, ""
+            if attempt < 7:
+                time.sleep(0.15)
+        return None, frame, area, actual, "title"
 
     def _is_sent_message(self, title, text):
         memory = self.memory.get(title)
@@ -605,16 +804,31 @@ class CopilotWorker(QObject):
             return
         instance, frame, area = self._snapshot(self.instance_id)
         ocr = self._get_ocr()
-        badges = capture.find_unread_rows(frame, area.x0)
         title = ocr.title(frame, area)
+        # 切换会话的瞬间标题栏可能还在重绘，读不到标题就再抓两帧；
+        # 仍为空则本轮不点击任何会话，避免把“自己正在看的会话”当未读去点。
+        for _ in range(2):
+            if title:
+                break
+            time.sleep(0.12)
+            instance, frame, area = self._snapshot(self.instance_id)
+            title = ocr.title(frame, area)
+        if not title:
+            self.signals.status.emit("未识别到当前会话标题，本轮跳过")
+            return
+        badges = capture.find_unread_rows(frame, area.x0)
+        selected_badges = {
+            y for y in badges if capture.is_selected_row(frame, y, area.x0)
+        }
+        badges = [y for y in badges if y not in selected_badges]
         switched = False
-        candidate_title = ""
+        candidate_title = title if selected_badges else ""
         if self.config.test_mode:
             if not is_test_chat(title):
                 if not badges:
                     self.signals.status.emit("测试模式：请向文件传输助手发送一条测试消息")
                     return
-                rows = ocr.rows(frame, area.x0, badges)
+                rows = ocr.rows(frame, area.x0)
                 candidates = match_unread_rows(
                     badges, rows, title, area.x0, skip_system=False,
                     only_title=TEST_CHAT_TITLE,
@@ -624,15 +838,19 @@ class CopilotWorker(QObject):
                     return
                 candidate = candidates[0]
                 automation.click_row(instance.instance_id, candidate.y)
-                instance, frame, area = self._snapshot(instance.instance_id, previous_frame=frame)
-                actual = ocr.title(frame, area)
-                if not self._valid_title(candidate.title, actual):
-                    self.signals.status.emit("测试模式：文件传输助手标题校验失败，本轮跳过")
+                instance, frame, area, actual, reason = self._open_unread_candidate(
+                    instance.instance_id, candidate, frame, title,
+                )
+                if instance is None:
+                    if reason == "content":
+                        self.signals.status.emit("测试模式：会话内容尚未刷新，本轮跳过")
+                    else:
+                        self.signals.status.emit("测试模式：文件传输助手标题校验失败，本轮跳过")
                     return
                 title, candidate_title, switched = actual, actual, True
                 self.signals.log.emit("系统", f"已打开测试会话：{title}")
             elif badges:
-                rows = ocr.rows(frame, area.x0, badges)
+                rows = ocr.rows(frame, area.x0)
                 candidates = match_unread_rows(
                     badges, rows, title, area.x0, skip_system=False,
                     only_title=TEST_CHAT_TITLE, include_current=True,
@@ -640,23 +858,45 @@ class CopilotWorker(QObject):
                 if candidates:
                     candidate = candidates[0]
                     automation.click_row(instance.instance_id, candidate.y)
-                    instance, frame, area = self._snapshot(instance.instance_id, previous_frame=frame)
-                    actual = ocr.title(frame, area)
-                    if not self._valid_title(candidate.title, actual):
-                        self.signals.status.emit("测试模式：文件传输助手标题校验失败，本轮跳过")
+                    instance, frame, area, actual, reason = self._open_unread_candidate(
+                        instance.instance_id, candidate, frame, title,
+                    )
+                    if instance is None:
+                        if reason == "content":
+                            self.signals.status.emit("测试模式：会话内容尚未刷新，本轮跳过")
+                        else:
+                            self.signals.status.emit("测试模式：文件传输助手标题校验失败，本轮跳过")
                         return
                     title, candidate_title, switched = actual, actual, True
         elif self.config.auto_switch and badges:
-            rows = ocr.rows(frame, area.x0, badges)
+            rows = ocr.rows(frame, area.x0)
             candidates = match_unread_rows(
                 badges, rows, title, area.x0, skip_system=self.config.skip_system)
             if candidates:
                 candidate = candidates[0]
                 automation.click_row(instance.instance_id, candidate.y)
-                instance, frame, area = self._snapshot(instance.instance_id, previous_frame=frame)
-                actual = ocr.title(frame, area)
-                if not self._valid_title(candidate.title, actual):
-                    self.signals.status.emit("未读扫描：会话标题校验失败，本轮跳过")
+                instance, frame, area, actual, reason = self._open_unread_candidate(
+                    instance.instance_id, candidate, frame, title,
+                )
+                if instance is None:
+                    if reason == "content":
+                        self.signals.log.emit(
+                            "系统",
+                            f"未读会话内容尚未刷新，本轮跳过：{candidate.title}",
+                        )
+                        self.signals.status.emit("未读扫描：会话内容尚未刷新，本轮跳过")
+                    elif actual:
+                        self.signals.log.emit(
+                            "系统",
+                            f"未读标题校验失败：列表“{candidate.title}”，聊天区“{actual}”",
+                        )
+                        self.signals.status.emit("未读扫描：会话标题校验失败，本轮跳过")
+                    else:
+                        self.signals.log.emit(
+                            "系统",
+                            f"聊天区标题未识别，本轮跳过：{candidate.title}",
+                        )
+                        self.signals.status.emit("未读扫描：聊天区标题未识别，本轮跳过")
                     return
                 title, candidate_title, switched = actual, actual, True
             else:
@@ -670,18 +910,19 @@ class CopilotWorker(QObject):
                 # 新消息就在当前已打开的会话里：直接读取，不重复点击列表行，
                 # 避免把带消息预览的 OCR 标题拿去和真实标题做严格相等校验。
                 candidate_title = title
-        if not title:
-            self.signals.status.emit("未识别到当前会话标题，本轮跳过")
-            return
         self.current_title = title
         if (not self.config.test_mode
                 and ((self.config.skip_system and is_system_chat(title))
                      or (not self.config.reply_groups and is_group_title(title)))):
             self.signals.status.emit(f"正在跳过系统或群会话：{title}")
             return
-        raw_lines = ocr.messages(frame, area, short_text=self.config.test_mode)
+        group_chat = is_group_title(title)
+        raw_lines = ocr.messages(
+            frame, area, short_text=self.config.test_mode, group=group_chat,
+        )
         lines = raw_lines
         images = ocr.images(frame, area, lines) if self.config.understand_images else []
+        images = _associate_image_senders(images, lines)
         memory = self.memory.get(title)
         unobserved_raw = memory.unobserved_lines(raw_lines)
         unobserved_ids = {id(line) for line in unobserved_raw}
@@ -736,9 +977,23 @@ class CopilotWorker(QObject):
             line for line in fresh_lines
             if line.kind != "in" or not memory.is_sent_text(line.text)
         ]
-        events = [(line.y, line.text, None) for line in fresh_lines]
+        events = [
+            (line.y,
+             f"【群成员：{line.sender}】{line.text}"
+             if group_chat and line.sender else line.text,
+             None)
+            for line in fresh_lines
+        ]
         events.extend(
-            (image.y, f"[图片:{hashlib.sha1(image.data).hexdigest()[:12]}]", image)
+            (image.y,
+             (f"[{'群成员：' + image.sender if image.sender else '群成员'}"
+              f"{'视频画面' if image.media_type == 'video' else '图片'}"
+              f":{hashlib.sha1(image.data).hexdigest()[:12]}] "
+              f"{image.recognized_text}".strip())
+             if group_chat else
+             (f"[{'视频画面' if image.media_type == 'video' else '图片'}:"
+              f"{hashlib.sha1(image.data).hexdigest()[:12]}]"),
+             image)
             for image in fresh_images
         )
         if not events:
@@ -764,13 +1019,18 @@ class CopilotWorker(QObject):
         memory.observe(lines, allow_latest=allow_latest)
         memory.observe_images(images, allow_latest=allow_latest)
         self.message_hashes[title] = digest
+        at_target = _group_at_target(title, fresh_lines, self.config.assistant_name)
+        generation_kwargs = {"at_target": at_target} if at_target else {}
         if references:
             self._generate_reply(
                 instance.instance_id, title, source_text, lines, images[-3:],
-                references=references,
+                references=references, **generation_kwargs,
             )
         else:
-            self._generate_reply(instance.instance_id, title, source_text, lines, images[-3:])
+            self._generate_reply(
+                instance.instance_id, title, source_text, lines, images[-3:],
+                **generation_kwargs,
+            )
         if candidate_title:
             self.signals.status.emit(f"已处理未读：{title}")
         else:
@@ -778,6 +1038,7 @@ class CopilotWorker(QObject):
 
     def _generate_reply(
         self, instance_id, title, source_text, lines, images=None, references=None,
+        at_target=None,
     ):
         decision = self.guard.check(
             title, source_text, reply_groups=self.config.reply_groups,
@@ -788,8 +1049,16 @@ class CopilotWorker(QObject):
             return
         images = images or []
         references = references or []
+        group_chat = is_group_title(title)
+        if at_target is None:
+            at_target = _group_at_target(title, lines, self.config.assistant_name)
         request_id = uuid.uuid4().hex
-        recognized_text = _format_recognized_messages(lines, images)
+        recognized_text = _format_recognized_messages(lines, images, group_chat)
+        media_summary = _format_media_summary(images, group_chat)
+        try:
+            media_previews = _save_media_previews(request_id, images)
+        except OSError:
+            media_previews = ()
         content_summary = _format_content_references(references)
         if content_summary:
             recognized_text += "\n\n【外部内容】\n" + content_summary
@@ -818,6 +1087,8 @@ class CopilotWorker(QObject):
                 model_input=model_input,
                 content_summary=content_summary,
                 channel_trace=getattr(error, "channel_trace", ""),
+                media_summary=media_summary,
+                media_previews=media_previews,
             )
             self.signals.activity.emit(activity)
             self.signals.log.emit("错误", f"{title}：模型请求失败（{error}）")
@@ -835,7 +1106,7 @@ class CopilotWorker(QObject):
             plan = DeliveryPlan(result.text)
         draft = ReplyDraft(
             request_id, instance_id, title, plan.caption, source_text,
-            artifacts=plan.artifacts,
+            artifacts=plan.artifacts, at_target=at_target,
         )
         self.drafts[request_id] = draft
         auto_send = self._auto_send_allowed(draft)
@@ -859,6 +1130,8 @@ class CopilotWorker(QObject):
             model_input=model_input,
             content_summary=content_summary,
             channel_trace=result.channel_trace,
+            media_summary=media_summary,
+            media_previews=media_previews,
             delivery_type="file" if plan.artifacts else "text",
             artifact_summary=plan.artifact_summary,
         )
@@ -979,6 +1252,9 @@ class CopilotWorker(QObject):
                 self.signals.draft_resolved.emit(draft.request_id, True)
                 return True
             text_steps = sum(1 for kind, _ in steps if kind == "text")
+            first_text_index = next(
+                (index for index, (kind, _) in enumerate(steps) if kind == "text"), -1,
+            )
             if text_steps > 1:
                 self.signals.log.emit("发送", f"{draft.title}：将分 {text_steps} 条发送文字")
             for index in range(next_index, len(steps)):
@@ -998,7 +1274,13 @@ class CopilotWorker(QObject):
                 if kind == "text":
                     self.signals.status.emit(
                         f"正在分段发送 {index + 1}/{len(steps)}：{draft.title}")
-                    automation.fill_reply(draft.instance_id, area, value)
+                    at_target = draft.at_target if index == first_text_index else ""
+                    if at_target:
+                        automation.fill_reply(
+                            draft.instance_id, area, value, at_target=at_target,
+                        )
+                    else:
+                        automation.fill_reply(draft.instance_id, area, value)
                     automation.send_filled_reply(draft.instance_id, area)
                     self.memory.get(draft.title).remember_sent_text(value)
                 else:
@@ -1081,7 +1363,16 @@ class CopilotWorker(QObject):
                     self.signals.log.emit(
                         "填入", f"{draft.title}：剩余内容仅包含附件，请使用“确认发送”")
                     return
-                automation.fill_reply(draft.instance_id, area, remaining_text)
+                first_text_index = next(
+                    (index for index, (kind, _) in enumerate(draft.steps) if kind == "text"), -1,
+                )
+                at_target = draft.at_target if draft.next_step <= first_text_index else ""
+                if at_target:
+                    automation.fill_reply(
+                        draft.instance_id, area, remaining_text, at_target=at_target,
+                    )
+                else:
+                    automation.fill_reply(draft.instance_id, area, remaining_text)
                 self.signals.log.emit("填入", f"已填入：{draft.title}")
             except Exception as error:
                 self.signals.log.emit("填入", f"填入失败：{error}")

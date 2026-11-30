@@ -12,11 +12,15 @@ class GuardDecision:
 
 
 class ReplyGuard:
+    # “已回复过”只用于挡住重复扫描/自己的回声；同一句话过一段时间
+    # 再发属于新消息，不能永久拦截。
+    DUPLICATE_WINDOW = 600.0
+
     def __init__(self, cooldown=8.0, hourly_limit=30):
         self.cooldown = max(0.0, float(cooldown))
         self.hourly_limit = max(1, int(hourly_limit))
         self.last_sent = {}
-        self.sent_keys = set()
+        self.sent_keys = {}
         self.sent_times = deque()
 
     def check(self, title: str, text: str, reply_groups=True, skip_system=True, now=None,
@@ -30,7 +34,8 @@ class ReplyGuard:
         if is_group_title(title) and not reply_groups:
             return GuardDecision(False, "群聊回复已关闭")
         key = (title, message_key(text))
-        if key in self.sent_keys:
+        sent_at = self.sent_keys.get(key)
+        if sent_at is not None and now - sent_at < self.DUPLICATE_WINDOW:
             return GuardDecision(False, "这条消息已经回复过")
         last = self.last_sent.get(title)
         if last is not None and now - last < self.cooldown:
@@ -44,7 +49,10 @@ class ReplyGuard:
     def mark_sent(self, title: str, text: str, now=None):
         now = time.monotonic() if now is None else now
         self.last_sent[title] = now
-        self.sent_keys.add((title, message_key(text)))
+        self.sent_keys[(title, message_key(text))] = now
         self.sent_times.append(now)
         if len(self.sent_keys) > 1000:
-            self.sent_keys = set(list(self.sent_keys)[-800:])
+            self.sent_keys = {
+                key: sent_at for key, sent_at in self.sent_keys.items()
+                if now - sent_at < self.DUPLICATE_WINDOW
+            }
