@@ -42,8 +42,8 @@ class CaptureTests(unittest.TestCase):
         frame = np.full((700, 1000, 3), 30, dtype=np.uint8)
         cv2.rectangle(frame, (75, 190), (120, 235), (70, 90, 110), -1)
         cv2.circle(frame, (92, 224), 5, (240, 45, 50), -1)
-        cv2.circle(frame, (112, 204), 8, (240, 45, 50), -1)
-        cv2.putText(frame, "1", (110, 208), cv2.FONT_HERSHEY_SIMPLEX,
+        cv2.circle(frame, (92, 204), 8, (240, 45, 50), -1)
+        cv2.putText(frame, "1", (90, 208), cv2.FONT_HERSHEY_SIMPLEX,
                     0.35, (255, 255, 255), 1, cv2.LINE_AA)
         cv2.circle(frame, (175, 204), 5, (240, 45, 50), -1)
         rows = find_unread_rows(frame, 300)
@@ -52,8 +52,8 @@ class CaptureTests(unittest.TestCase):
 
     def test_unread_numbered_group_badge_scales_with_dpi(self):
         frame = np.full((647, 894, 3), 30, dtype=np.uint8)
-        cv2.circle(frame, (204, 551), 11, (240, 45, 50), -1)
-        cv2.putText(frame, "1", (201, 557), cv2.FONT_HERSHEY_SIMPLEX,
+        cv2.circle(frame, (150, 551), 11, (240, 45, 50), -1)
+        cv2.putText(frame, "1", (147, 557), cv2.FONT_HERSHEY_SIMPLEX,
                     0.5, (255, 255, 255), 1, cv2.LINE_AA)
         self.assertTrue(any(abs(row - 551) <= 2 for row in find_unread_rows(frame, 537)))
 

@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 build/
+build-v*/
 dist/
 .trash_*/
 *.spec.bak
@@ -24,3 +25,5 @@ workflow-media/
 e2e-test-files/
 Thumbs.db
 Desktop.ini
+# 用户自行维护的工作资料（家教单等业务数据），只留在本机，不进公开仓库。
+工作资料区/

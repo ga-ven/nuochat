@@ -60,6 +60,21 @@ class ChatTests(unittest.TestCase):
         )
         self.assertEqual([item.title for item in candidates], [rows[0][1]])
 
+    def test_unread_matching_recovers_title_above_system_preview(self):
+        rows = [(289.0, "心平气和，福蕴孙家"), (309.0, "你撤回了一条消息")]
+        candidates = match_unread_rows([300], rows, "Gaven", 300)
+        self.assertEqual([(c.y, c.title) for c in candidates],
+                         [(289, "心平气和，福蕴孙家")])
+
+    def test_unread_matching_ignores_lone_recalled_message_preview(self):
+        rows = [(309.0, "你撤回了一条消息")]
+        self.assertEqual(match_unread_rows([300], rows, "Gaven", 300), [])
+
+    def test_unread_matching_recovers_news_title_above_summary(self):
+        rows = [(290.0, "腾讯新闻"), (310.0, "若没意外，2027年开始，金价、房价。物")]
+        candidates = match_unread_rows([300], rows, "Gaven", 300, skip_system=False)
+        self.assertEqual([(c.y, c.title) for c in candidates], [(290, "腾讯新闻")])
+
     def test_unread_matching_skips_preview_with_colon_above_title(self):
         rows = [(312, "Tiger：[视频号]刘益宁3191的动态"), (354, "Gaven")]
         candidates = match_unread_rows([353], rows, "心平气和,福蕴孙家(9)", 300)
@@ -173,17 +188,18 @@ class ChatTests(unittest.TestCase):
         )
 
     def test_long_reply_groups_complete_sentences_instead_of_one_sentence_per_message(self):
-        first = "第一项说明：" + "甲" * 64 + "。"
-        second = "第二项说明：" + "乙" * 64 + "。"
-        third = "第三项说明：" + "丙" * 64 + "。"
-        self.assertEqual(
-            split_reply_chunks(first + second + third),
-            [first + second, third],
-        )
+        # 正常聊天按语义切成短气泡，不再把多句话攒成 180 字的大段。
+        first = "第一项说明：" + "甲" * 24 + "。"
+        second = "第二项说明：" + "乙" * 24 + "。"
+        text = first + second
+        chunks = split_reply_chunks(text)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual("".join(chunks), text)  # 不丢字
+        self.assertTrue(all(len(chunk) <= 60 for chunk in chunks))
 
     def test_long_sentence_split_keeps_break_punctuation_on_previous_chunk(self):
-        first = "甲" * 170 + "，"
-        second = "乙" * 20 + "。"
+        first = "甲" * 40 + "，"
+        second = "乙" * 10 + "。"
         chunks = split_reply_chunks(first + second)
         self.assertEqual(chunks, [first, second])
         self.assertTrue(chunks[0].endswith("，"))
@@ -204,13 +220,47 @@ class ChatTests(unittest.TestCase):
         self.assertTrue(any(code in chunk for chunk in chunks))
         self.assertTrue(any(url in chunk for chunk in chunks))
 
-    def test_short_acknowledgement_does_not_become_a_separate_message(self):
-        first = "甲" * 120 + "。"
-        second = "乙" * 60 + "。"
-        self.assertEqual(
-            split_reply_chunks(first + second + "好的。"),
-            [first, second + "好的。"],
+    def test_chat_reply_splits_into_short_natural_bubbles(self):
+        """像截图里那种 150 字长回复，要切成多条短气泡，不能一大段发出去。"""
+        reply = (
+            "@李晨 Eugene 小曜在～初中数学单我先帮您登记匹配，但发群前需要您先发文字简历和接单偏好哦。"
+            "目前看到【南山区前海雷圳初二数学】周末1次2h、260/次，要求熟悉深圳中考且有经验，您看是否接受。"
+            "简历里麻烦补充：可接地区、年级科目、空闲时间、期待薪资、学校/身份。"
+            "收到后我先核对，再转对应客服确认是否安排～"
         )
+        chunks = split_reply_chunks(reply)
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertTrue(all(len(chunk) <= 60 for chunk in chunks))
+        self.assertEqual("".join(chunks).replace(" ", ""), reply.replace(" ", ""))
+
+    def test_no_spaces_inserted_between_chinese_chunks(self):
+        chunks = split_reply_chunks("你好呀，今天天气不错，我们出去走走吧，你看怎么样呢？")
+        self.assertEqual("".join(chunks), "你好呀，今天天气不错，我们出去走走吧，你看怎么样呢？")
+        self.assertFalse(any(" " in chunk for chunk in chunks))
+
+    def test_order_block_kept_whole_not_split(self):
+        """家教单原文整块发送，不被气泡切分打断。"""
+        order = (
+            "好的，这边有一份合适的单子，给您看下：\n"
+            "【H深圳市南山前海雷圳初二数学】\n"
+            "【学生】男孩，数学57分左右\n"
+            "【次数】周末1次，2h/次\n"
+            "【薪酬】260/次\n"
+            "【要求】男女不限，有家教经验\n"
+            "您看这个可以接吗？方便的话发下简历～"
+        )
+        chunks = split_reply_chunks(order)
+        block = "\n".join(order.splitlines()[1:6])
+        self.assertTrue(any(block in chunk for chunk in chunks))
+        self.assertEqual(sum(1 for c in chunks if "【薪酬】" in c), 1)
+
+    def test_short_acknowledgement_does_not_become_a_separate_message(self):
+        # 极短尾句（如「好嘞」）并回上一条，不单独占一个气泡。
+        first = "甲" * 30 + "。"
+        second = "乙" * 20 + "。"
+        chunks = split_reply_chunks(first + second + "好嘞")
+        self.assertLess(len(chunks), 3)
+        self.assertTrue(any("好嘞" in chunk for chunk in chunks))
 
     def test_memory_baseline_and_new_messages(self):
         memory = ConversationMemory()

@@ -1,5 +1,6 @@
 import base64
 from dataclasses import dataclass
+from datetime import date, timedelta
 from urllib.parse import urlparse
 
 import httpx
@@ -81,14 +82,38 @@ def _reference_message(references, max_chars):
     )
 
 
-def build_model_messages(title, lines, config, images=None, references=None):
-    prompt = config.model_system_prompt + f"\n当前会话：{title}"
+_LENGTH_RULES = {
+    "精简": "回复保持精简：一般 1～2 句，直接给出结论。",
+    "标准": "每次回复 2～4 句：先直接回应问题，再给一个明确的下一步；不要只回一句。",
+    "详细": "每次回复 4～6 句：先解释原因，再给出具体步骤或建议；可适当分点，不要冗长。",
+}
+
+
+def _today_context(today=None):
+    """让模型知道「今天/昨天」指哪天，避免把用户的时间提问当成模糊表述。"""
+    today = today or date.today()
+    yesterday = today - timedelta(days=1)
+    return (
+        f"\n当前日期：{today.isoformat()}（今天）；"
+        f"昨天：{yesterday.isoformat()}。"
+        "用户提到「今天/今天新单」指当天，「昨天」指前一日。"
+    )
+
+
+def build_model_messages(title, lines, config, images=None, references=None,
+                         work_context="", today=None):
+    prompt = config.model_system_prompt + _today_context(today) + f"\n当前会话：{title}"
+    if work_context:
+        prompt += work_context
+    length_rule = _LENGTH_RULES.get(
+        getattr(config, "reply_length", "标准"), _LENGTH_RULES["标准"])
+    prompt += "\n【回复长度】" + length_rule
     group_chat = is_group_title(title) or any(
         getattr(line, "sender", "") for line in lines
     )
     if group_chat:
         prompt += (
-            "\n这是群聊：不同消息可能来自不同群成员，不要把所有 incoming 消息都当成同一个客户。"
+            "\n这是群聊：不同消息可能来自不同群成员，不要把所有 incoming 消息都当成同一个客户；也不要在回复里输出“【我方/助手】”“【群成员：…】”这类历史标签。"
             "请按消息中的“群成员”标注区分发送者，结合真实上下文回复。"
             "若最新消息在 @ 你，请重点回复那位发送者；不要凭空提及或 @ 其他成员。"
         )
@@ -201,10 +226,14 @@ class LLMClient:
     def __init__(self, transport=None):
         self.transport = transport
 
-    def generate_with_usage(self, title, lines, config, api_key, images=None, references=None):
+    def generate_with_usage(self, title, lines, config, api_key, images=None,
+                            references=None, work_context="", today=None):
         if not api_key:
             raise LLMError("请先在设置中填写 API Key")
-        messages = build_model_messages(title, lines, config, images=images, references=references)
+        messages = build_model_messages(
+            title, lines, config, images=images, references=references,
+            work_context=work_context, today=today,
+        )
         payload = {
             "model": config.model,
             "messages": messages,
@@ -256,7 +285,9 @@ class LLMClient:
             model=config.model,
         )
 
-    def generate(self, title, lines, config, api_key, images=None, references=None):
+    def generate(self, title, lines, config, api_key, images=None, references=None,
+                 work_context="", today=None):
         return self.generate_with_usage(
             title, lines, config, api_key, images=images, references=references,
+            work_context=work_context, today=today,
         ).text

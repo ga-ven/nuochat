@@ -32,7 +32,7 @@ class EngineTests(unittest.TestCase):
         client = LLMClient(httpx.MockTransport(handler))
         config = replace(
             AppConfig(), base_url="https://example.test/v1", model="test-model",
-            training_document_name="培训.txt", training_document_text="试听需先预约。",
+            training_document_name="工作资料.txt", training_document_text="试听需先预约。",
         )
         lines = [MessageLine("in", "客户消息", 10), MessageLine("out", "历史回复", 20)]
         self.assertEqual(client.generate("客户甲", lines, config, "header-only-secret"), "收到")
@@ -41,6 +41,35 @@ class EngineTests(unittest.TestCase):
         self.assertIn("试听需先预约", captured["body"]["messages"][0]["content"])
         self.assertEqual(captured["body"]["messages"][-1]["role"], "assistant")
         self.assertEqual(captured["body"]["model"], "test-model")
+
+    def test_work_context_reaches_request_payload(self):
+        captured = {}
+
+        def handler(request):
+            captured["body"] = json.loads(request.content)
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "推荐初二数学单"}}]
+            })
+
+        client = LLMClient(httpx.MockTransport(handler))
+        lines = [MessageLine("in", "有没有合适的数学家教单", 10)]
+        client.generate(
+            "客户甲", lines, AppConfig(), "secret",
+            work_context="\n\n【工作资料区检索结果】\n【单号 3 · 初二数学】薪酬 260/次",
+        )
+        system_prompt = captured["body"]["messages"][0]["content"]
+        self.assertIn("工作资料区检索结果", system_prompt)
+        self.assertIn("初二数学", system_prompt)
+
+    def test_system_prompt_carries_today_and_yesterday(self):
+        from datetime import date
+        prompt = build_model_messages(
+            "客户甲", [], AppConfig(), today=date(2026, 12, 1),
+        )[0]["content"]
+        self.assertIn("2026-12-01", prompt)
+        self.assertIn("2026-11-30", prompt)
+        self.assertIn("今天", prompt)
+        self.assertIn("昨天", prompt)
 
     def test_file_delivery_prompt_is_opt_in(self):
         enabled = build_model_messages("客户甲", [], AppConfig())[0]["content"]
@@ -83,7 +112,8 @@ class EngineTests(unittest.TestCase):
             config, images=[image],
         )
         preview = format_model_input(messages)
-        self.assertIn("[01] system\n客服规则\n当前会话：客户甲", preview)
+        self.assertTrue(preview.startswith("[01] system\n客服规则\n"))
+        self.assertIn("当前会话：客户甲", preview)
         self.assertIn("[02] user\n客户问题", preview)
         self.assertIn("[03] assistant\n历史回复", preview)
         self.assertIn("客户发来的聊天图片", preview)

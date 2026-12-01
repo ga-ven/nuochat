@@ -37,7 +37,7 @@ def _write_text_pdf(path):
 class TrainingDocumentTests(unittest.TestCase):
     def test_plain_text_and_gbk(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "培训.txt"
+            path = Path(directory) / "工作资料.txt"
             path.write_text("课程咨询先确认年级。", encoding="utf-8")
             self.assertEqual(load_training_document(path).text, "课程咨询先确认年级。")
             path.write_bytes("收费必须核实。".encode("gb18030"))
@@ -45,7 +45,7 @@ class TrainingDocumentTests(unittest.TestCase):
 
     def test_docx_paragraphs(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "培训.docx"
+            path = Path(directory) / "工作资料.docx"
             xml = (
                 '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
                 '<w:body><w:p><w:r><w:t>先问年级</w:t></w:r></w:p>'
@@ -57,7 +57,7 @@ class TrainingDocumentTests(unittest.TestCase):
 
     def test_pdf_text(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "培训.pdf"
+            path = Path(directory) / "工作资料.pdf"
             _write_text_pdf(path)
             self.assertIn("Course fee is 99 yuan.", load_training_document(path).text)
 
@@ -99,7 +99,7 @@ class TrainingDocumentTests(unittest.TestCase):
 
     def test_long_document_is_truncated(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "培训.md"
+            path = Path(directory) / "工作资料.md"
             path.write_text("培" * (MAX_TRAINING_CHARS + 100), encoding="utf-8")
             document = load_training_document(path)
             self.assertTrue(document.truncated)

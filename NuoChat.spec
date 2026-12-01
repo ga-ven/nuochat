@@ -1,8 +1,22 @@
+import os
 import sys
 from pathlib import Path
 
 from nuochat import __exe_name__
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+# onefile 模式每次启动都要把整个运行时（约 340 MB）解包到临时目录。
+# Windows 默认解到 %TEMP%，也就是 C 盘；进程被强杀或崩溃时不清理，
+# 反复调试会在 C:\Users\<user>\AppData\Local\Temp 下堆积成百上千个 _MEI* 目录。
+# 实测一天开 23 次就吃掉 7.8 GB。这里把解包目录固定到非系统盘。
+# 需要覆盖时设环境变量 NUOCHAT_RUNTIME_TMP 后重新构建。
+_default_runtime_tmp = r"D:\Temp\NuoChat"
+if not Path("D:/").exists():
+    _default_runtime_tmp = str(
+        Path(os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))) / "NuoChat" / "runtime"
+    )
+runtime_tmpdir = os.environ.get("NUOCHAT_RUNTIME_TMP", _default_runtime_tmp)
+Path(runtime_tmpdir).mkdir(parents=True, exist_ok=True)
 
 binary_roots = [
     Path(sys.prefix) / "Library" / "bin",
@@ -66,4 +80,5 @@ exe = EXE(
     console=False,
     disable_windowed_traceback=False,
     icon="assets/icon.ico",
+    runtime_tmpdir=runtime_tmpdir,
 )

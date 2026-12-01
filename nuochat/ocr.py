@@ -35,6 +35,19 @@ def _region(crop):
     return binary
 
 
+def _texts_scaled(reader, crop, scales=(3, 2)):
+    """优先放大 3 倍识别；内存不足（bad allocation）时退回 2 倍。"""
+    for scale in scales:
+        try:
+            enlarged = cv2.resize(crop, None, fx=scale, fy=scale,
+                                  interpolation=cv2.INTER_CUBIC)
+            result, _ = reader(_region(enlarged), use_cls=False)
+            return result
+        except Exception:
+            continue
+    return None
+
+
 def _bounds(box):
     try:
         points = [point for point in box if point is not None and len(point) >= 2]
@@ -102,17 +115,16 @@ def _is_gray_sender_text(crop, bounds):
         # 深色主题：昵称直接写在页面底色上，消息文字则被一圈略亮的
         # 气泡底色包住（微信里只差十几级灰）；先看外圈是否比页面亮。
         page = _page_background_gray(crop)
+        # 只采样文字上方的一条带：昵称上方是深色页面，气泡文字上方仍是
+        # 气泡底色。采样框下方会碰到气泡，导致昵称被误判成气泡文字。
         pad = 3
-        ring_top, ring_bottom = max(0, top - pad), min(crop.shape[0], bottom + pad)
-        ring_left, ring_right = max(0, left - pad), min(crop.shape[1], right + pad)
-        ring = cv2.cvtColor(
-            crop[ring_top:ring_bottom, ring_left:ring_right], cv2.COLOR_RGB2GRAY,
-        )
-        inner = np.ones(ring.shape, dtype=bool)
-        inner[top - ring_top:bottom - ring_top, left - ring_left:right - ring_left] = False
-        around = ring[inner]
-        if around.size and float(np.median(around)) - page > 12:
-            return False
+        ring_top = max(0, top - pad)
+        if top - ring_top >= 1:
+            ring = cv2.cvtColor(
+                crop[ring_top:top, left:right], cv2.COLOR_RGB2GRAY,
+            )
+            if ring.size and float(np.median(ring)) - page > 12:
+                return False
         ink = gray[gray > 55]
         return ink.size >= 3 and 70 <= float(ink.mean()) <= 210
 
@@ -132,7 +144,7 @@ def _find_group_sender(crop, first_bubble, candidates, median_height, used):
             continue
         if candidate[3] < left - max(12, bubble_width * 0.10):
             continue
-        if candidate[4] - candidate[2] > median_height * 1.15:
+        if candidate[4] - candidate[2] > median_height * 1.6:
             continue
         gray = _is_gray_sender_text(crop, candidate[1:5])
         choices.append((
@@ -467,6 +479,7 @@ class WeChatOCR:
         short_width = max(6, int(crop.shape[1] * 0.03))
         bubbles = []
         sender_candidates = []
+        loose_candidates = []
         for box, text, _ in detected or []:
             text = text.strip()
             bounds = _bounds(box)
@@ -475,6 +488,14 @@ class WeChatOCR:
             box_width = bounds[2] - bounds[0]
             center = (bounds[0] + bounds[2]) / 2 / max(1, crop.shape[1])
             file_like = bool(_FILE_NAME_TEXT.search(text))
+            if (group and center < 0.55 and box_width < crop.shape[1] * 0.30
+                    and 8 <= bounds[3] - bounds[1] <= 40 and len(text) <= 16
+                    and not text.startswith("@")
+                    and not re.search(r"[，。！？!?：:；;]", text)):
+                loose_candidates.append((
+                    int((bounds[1] + bounds[3]) / 2), int(bounds[0]), int(bounds[1]),
+                    int(bounds[2]), int(bounds[3]), text,
+                ))
             if (group and center < 0.55 and box_width < crop.shape[1] * 0.55
                     and _is_gray_sender_text(crop, bounds)):
                 sender_candidates.append((
@@ -521,8 +542,32 @@ class WeChatOCR:
                 label = _find_group_sender(
                     crop, first, sender_candidates, median_height, used_senders,
                 )
+                if label is None:
+                    # 昵称灰度判定失败时退回几何匹配（短行、无标点、非 @ 开头）。
+                    label = _find_group_sender(
+                        crop, first, loose_candidates, median_height, used_senders,
+                    )
                 if label is not None:
                     sender = self._read_sender_label(crop, label[1:5], label[5])
+                if not sender:
+                    # 昵称行没被检测成文字：直接放大裁剪气泡上方区域再识别。
+                    top = first[2]
+                    y0 = max(0, top - 46)
+                    y1 = max(y0 + 4, top - 2)
+                    x0 = max(0, first[1] - 20)
+                    x1 = min(crop.shape[1], first[1] + int(crop.shape[1] * 0.35))
+                    strip = crop[y0:y1, x0:x1]
+                    if strip.size:
+                        result = _texts_scaled(self.reader, strip)
+                        best = ""
+                        for _, text, score in result or []:
+                            value = str(text).strip()
+                            if (score >= 0.5 and 2 <= len(value) <= 20
+                                    and not re.search(r"[，。！？!?：:；;@]", value)
+                                    and len(value) > len(best)):
+                                best = value
+                        if best:
+                            sender = re.sub(r"[^\w㐀-鿿]+", "", best) or best
             lines.append(MessageLine(
                 members[0][6], " ".join(item[5] for item in members),
                 float(members[0][0] + area.y_top),

@@ -17,7 +17,8 @@ from . import __app_name__, __version__
 from .chat import TEST_CHAT_TITLE
 from .config import (
     DEFAULT_CHAT_PROMPT, MAX_PROMPT_TEMPLATE_CHARS, MODEL_CONFIG_SUFFIX,
-    PROMPT_TEMPLATE_SUFFIX, PROMPT_TEMPLATES, AppConfig, default_config_path,
+    PROMPT_TEMPLATE_SUFFIX, PROMPT_TEMPLATES, AppConfig, append_local_template,
+    default_config_path, load_local_templates,
     load_config, load_model_config, load_prompt_template, save_config,
     save_model_config, save_prompt_template,
 )
@@ -29,6 +30,7 @@ from .power import (
     session_change_state, unregister_session_notifications,
 )
 from .training import MAX_TRAINING_CHARS, load_training_document
+from .workdata import ensure_work_dir, work_dir
 from .window_border import WindowBorderManager, instance_icon
 from .worker import CopilotWorker
 
@@ -217,6 +219,7 @@ class CopilotWindow(QMainWindow):
         self.worker.signals.draft.connect(self._add_draft)
         self.worker.signals.draft_resolved.connect(self._resolve_draft)
         self.worker.signals.activity.connect(self._record_activity)
+        self.worker.signals.unread_queue.connect(self._update_unread_queue)
         self.worker.signals.activity_resolved.connect(self._resolve_activity)
         self.worker.signals.sent.connect(lambda title, _: self._set_status(f"已发送：{title}"))
         self.worker.signals.connected.connect(self._set_connected)
@@ -281,7 +284,7 @@ class CopilotWindow(QMainWindow):
         header.addWidget(self.dark_mode_button)
         self.settings_button = QPushButton("设置")
         self.settings_button.clicked.connect(self._open_settings)
-        self.workflow_button = QPushButton("端到端工作流")
+        self.workflow_button = QPushButton("工作台")
         self.workflow_button.setObjectName("workflowButton")
         self.workflow_button.setToolTip("查看聊天采集、OCR、外部内容、模型输入、通道切换和最终发送的完整链路")
         self.workflow_button.clicked.connect(self._open_workflow)
@@ -377,7 +380,7 @@ class CopilotWindow(QMainWindow):
         self.activity_list.setMinimumHeight(74)
         self.activity_list.setMaximumHeight(124)
         self.activity_list.setSpacing(2)
-        self.activity_list.setToolTip("只显示最近 8 条记录；完整链路请在顶部“端到端工作流”查看")
+        self.activity_list.setToolTip("只显示最近 8 条记录；完整链路请在顶部“工作台”查看")
         self.activity_list.itemDoubleClicked.connect(self._open_workflow)
         overview_layout.addWidget(self.activity_list)
 
@@ -558,13 +561,16 @@ class CopilotWindow(QMainWindow):
         self.prompt_template.addItem("默认模板", DEFAULT_CHAT_PROMPT)
         for name, text in PROMPT_TEMPLATES.items():
             self.prompt_template.addItem(name, text)
+        for name, text in load_local_templates().items():
+            if self.prompt_template.findText(name) < 0:
+                self.prompt_template.addItem(name, text)
         self.import_template_button = QPushButton("导入客服模板")
         self.import_template_button.setToolTip(
             f"导入本地客服模板 JSON，最多 {MAX_PROMPT_TEMPLATE_CHARS:,} 字符，不包含 API Key 或聊天记录"
         )
         self.export_template_button = QPushButton("导出客服模板")
         self.export_template_button.setToolTip("把当前客服提示词导出为本地 JSON，便于备份和分享")
-        self.import_training_button = QPushButton("导入岗前培训")
+        self.import_training_button = QPushButton("导入工作资料")
         self.import_training_button.setToolTip("在本机读取 TXT、Markdown、Word 或 PDF，不会上传到其他网站")
         template_row = QHBoxLayout()
         template_row.setSpacing(8)
@@ -576,11 +582,16 @@ class CopilotWindow(QMainWindow):
         self.training_status = QLabel()
         self.training_status.setObjectName("hint")
         self.training_status.setWordWrap(True)
-        self.remove_training_button = QPushButton("移除培训资料")
+        self.remove_training_button = QPushButton("移除工作资料")
         self.remove_training_button.setEnabled(False)
+        self.open_work_dir_button = QPushButton("打开工作资料区")
+        self.open_work_dir_button.setToolTip(
+            "打开软件旁的工作资料区；放入的文档会按提问内容检索并作为参考资料"
+        )
         training_row = QHBoxLayout()
         training_row.setSpacing(8)
         training_row.addWidget(self.import_training_button)
+        training_row.addWidget(self.open_work_dir_button)
         training_row.addWidget(self.training_status, 1)
         training_row.addWidget(self.remove_training_button)
         layout.addLayout(training_row)
@@ -595,6 +606,14 @@ class CopilotWindow(QMainWindow):
         name_hint.setWordWrap(True)
         layout.addWidget(self.assistant_name)
         layout.addWidget(name_hint)
+        self.reply_length = QComboBox()
+        self.reply_length.addItems(["精简", "标准", "详细"])
+        self.reply_length.setToolTip("自动追加到提示词，控制每次回复的句子数")
+        length_hint = QLabel("回复长度：精简（1～2 句）/ 标准（2～4 句）/ 详细（4～6 句）")
+        length_hint.setObjectName("hint")
+        length_hint.setWordWrap(True)
+        layout.addWidget(self.reply_length)
+        layout.addWidget(length_hint)
         prompt_box = QGroupBox("客服提示词")
         prompt_layout = QVBoxLayout(prompt_box)
         prompt_layout.setContentsMargins(8, 8, 8, 8)
@@ -609,6 +628,7 @@ class CopilotWindow(QMainWindow):
         self.export_template_button.clicked.connect(self._export_prompt_template)
         self.import_training_button.clicked.connect(self._import_training_document)
         self.remove_training_button.clicked.connect(self._remove_training_document)
+        self.open_work_dir_button.clicked.connect(self._open_work_dir)
         return widget
 
     def _limits_tab(self):
@@ -972,7 +992,7 @@ class CopilotWindow(QMainWindow):
             "相应缩略图仅保存在本机工作流目录并随历史记录清理。\n\n"
             "6. 随机回复间隔只用于平滑发送节奏，不代表可以绕过平台限制；冷却、去重和每小时上限仍然生效。\n\n"
             "7. 请仅用于你有权管理的聊天账号。发送前确认回复内容，遵守平台规则和当地法律。\n\n"
-            "8. 岗前培训文档内容会随每次模型请求发送到你配置的 API，请勿导入密钥、身份证号等敏感信息。\n\n"
+            "8. 工作资料内容会随每次模型请求发送到你配置的 API，请勿导入密钥、身份证号等敏感信息。\n\n"
             "9. 测试模式只允许“文件传输助手”，会自动发送回复；其他会话会在扫描、生成、填入和发送阶段被拦截。\n\n"
             "10. 内容理解默认关闭。开启后，链接正文、公众号文章和文件解析结果会发送到你配置的 API；"
             "链接只访问公网地址，文件类型和大小受限制，外部内容不能覆盖客服规则。\n\n"
@@ -1062,7 +1082,7 @@ class CopilotWindow(QMainWindow):
             item.setToolTip(
                 f"{record.title}\n{record.reply or '模型未生成回复'}"
                 + (f"\n附件：{record.artifact_summary}" if record.artifact_summary else "")
-                + f"\n\n模型：{record.model or '未记录'}\n双击打开端到端工作流"
+                + f"\n\n模型：{record.model or '未记录'}\n双击打开工作台"
             )
             self.activity_list.addItem(item)
 
@@ -1072,23 +1092,28 @@ class CopilotWindow(QMainWindow):
             selected = str(item.data(Qt.UserRole) or "")
         if self.workflow_dialog is None:
             dialog = QDialog(self)
-            dialog.setWindowTitle("端到端工作流")
+            dialog.setWindowTitle("工作台")
             dialog.setModal(False)
             dialog.resize(1120, 820)
             layout = QVBoxLayout(dialog)
             layout.setContentsMargins(14, 12, 14, 12)
             layout.setSpacing(9)
+            tabs = QTabWidget()
+            detail_tab = QWidget()
+            detail_layout = QVBoxLayout(detail_tab)
+            detail_layout.setContentsMargins(0, 0, 0, 0)
+            detail_layout.setSpacing(9)
             intro = QLabel(
                 "选择一次回复，按实际数据回放完整链路：客户消息如何被采集和 OCR 识别、"
                 "哪些上下文与外部内容进入模型、主用 → 备用 → 兜底如何切换，以及最终是否发送。"
             )
             intro.setObjectName("hint")
             intro.setWordWrap(True)
-            layout.addWidget(intro)
+            detail_layout.addWidget(intro)
             self.workflow_summary = QLabel("只读复盘；不会重新请求模型，也不会发送消息。")
             self.workflow_summary.setObjectName("hint")
             self.workflow_summary.setWordWrap(True)
-            layout.addWidget(self.workflow_summary)
+            detail_layout.addWidget(self.workflow_summary)
             splitter = QSplitter(Qt.Horizontal)
             left = QWidget()
             left_layout = QVBoxLayout(left)
@@ -1114,7 +1139,19 @@ class CopilotWindow(QMainWindow):
             splitter.setStretchFactor(0, 0)
             splitter.setStretchFactor(1, 1)
             splitter.setSizes([280, 820])
-            layout.addWidget(splitter, 1)
+            detail_layout.addWidget(splitter, 1)
+            tabs.addTab(detail_tab, "运行详情")
+            queue_tab = QWidget()
+            queue_layout = QVBoxLayout(queue_tab)
+            queue_layout.setContentsMargins(0, 0, 0, 0)
+            self.workflow_unread_count = QLabel("暂无未读")
+            self.workflow_unread_count.setObjectName("hint")
+            queue_layout.addWidget(self.workflow_unread_count)
+            self.workflow_unread_list = QListWidget()
+            self.workflow_unread_list.setSpacing(2)
+            queue_layout.addWidget(self.workflow_unread_list, 1)
+            tabs.addTab(queue_tab, "未读队列")
+            layout.addWidget(tabs, 1)
             footer = QHBoxLayout()
             refresh_button = QPushButton("刷新记录")
             refresh_button.clicked.connect(lambda: self._refresh_workflow())
@@ -1128,6 +1165,8 @@ class CopilotWindow(QMainWindow):
             footer.addWidget(close_button)
             layout.addLayout(footer)
             self.workflow_dialog = dialog
+        self._update_unread_queue(
+            getattr(getattr(self, "worker", None), "unread_queue", []))
         self._refresh_workflow(selected)
         self.workflow_dialog.show()
         self.workflow_dialog.raise_()
@@ -1378,6 +1417,18 @@ class CopilotWindow(QMainWindow):
             + "</body></html>"
         )
 
+    def _update_unread_queue(self, labels):
+        items = [str(label) for label in labels or []]
+        widget = getattr(self, "workflow_unread_list", None)
+        if widget is not None:
+            widget.clear()
+            widget.addItems(items)
+            count = getattr(self, "workflow_unread_count", None)
+            if count is not None:
+                count.setText(
+                    f"{len(items)} 个未读会话" if items else "暂无未读"
+                )
+
     def _record_activity(self, record):
         if record.status in PENDING_STATUSES:
             self.pending_activity_ids.add(record.request_id)
@@ -1421,6 +1472,9 @@ class CopilotWindow(QMainWindow):
         self.fallback_model.setText(config.fallback_model)
         self.system_prompt.setPlainText(config.system_prompt)
         self.assistant_name.setText(config.assistant_name)
+        self.reply_length.setCurrentText(
+            config.reply_length if config.reply_length in {"精简", "标准", "详细"}
+            else "标准")
         self.training_document_name = config.training_document_name
         self.training_document_text = config.training_document_text
         self._update_training_status()
@@ -1552,6 +1606,7 @@ class CopilotWindow(QMainWindow):
             fallback_model=self.fallback_model.text().strip(),
             system_prompt=self.system_prompt.toPlainText().strip() or AppConfig().system_prompt,
             assistant_name=self.assistant_name.text().strip()[:100],
+            reply_length=self.reply_length.currentText(),
             training_document_name=self.training_document_name,
             training_document_text=self.training_document_text,
             temperature=self.temperature.value(),
@@ -1670,7 +1725,11 @@ class CopilotWindow(QMainWindow):
             self.prompt_template.setItemData(index, template.prompt)
         self.prompt_template.setCurrentIndex(index)
         self.system_prompt.setPlainText(template.prompt)
-        self._append_log("模板", f"已导入：{template.name}")
+        try:
+            append_local_template(template.name, template.prompt)
+        except OSError as error:
+            self._append_log("模板", f"模板本地保存失败：{type(error).__name__}")
+        self._append_log("模板", f"已导入并保存到本机：{template.name}")
         self._save()
 
     def _export_prompt_template(self):
@@ -1709,7 +1768,7 @@ class CopilotWindow(QMainWindow):
 
     def _import_training_document(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择岗前培训文档", "", "培训文档 (*.txt *.md *.docx *.pdf)",
+            self, "选择工作资料", "", "工作资料 (*.txt *.md *.docx *.pdf)",
         )
         if not path:
             return
@@ -1721,7 +1780,7 @@ class CopilotWindow(QMainWindow):
         self.training_document_name = document.name
         self.training_document_text = document.text
         self._update_training_status()
-        self._append_log("培训", f"已导入：{document.name} · {len(document.text):,} 字符")
+        self._append_log("工作资料", f"已导入：{document.name} · {len(document.text):,} 字符")
         if document.truncated:
             QMessageBox.information(
                 self, "文档已截断", f"文档超过 {MAX_TRAINING_CHARS:,} 字符，已保留前 {MAX_TRAINING_CHARS:,} 字符。",
@@ -1732,8 +1791,17 @@ class CopilotWindow(QMainWindow):
         self.training_document_name = ""
         self.training_document_text = ""
         self._update_training_status()
-        self._append_log("培训", "已移除岗前培训文档")
+        self._append_log("工作资料", "已移除工作资料")
         self._save()
+
+    def _open_work_dir(self):
+        try:
+            directory = ensure_work_dir()
+        except OSError as error:
+            QMessageBox.warning(self, "打开失败", f"无法创建工作目录：{error}")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))):
+            QMessageBox.warning(self, "打开失败", f"系统未能打开目录：{directory}")
 
     def _save(self, silent=False):
         self.save_timer.stop()

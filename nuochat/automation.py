@@ -1,4 +1,5 @@
 import ctypes
+import re
 import struct
 import time
 from ctypes import wintypes
@@ -50,6 +51,7 @@ u32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
 u32.AttachThreadInput.restype = wintypes.BOOL
 
 _CF_HDROP = 15
+_CF_UNICODETEXT = 13
 _GMEM_MOVEABLE = 0x0002
 _WM_PASTE = 0x0302
 _KEYEVENTF_KEYUP = 0x0002
@@ -210,6 +212,126 @@ def _type_text(hwnd, text):
         time.sleep(0.01)
 
 
+class _LastInputInfo(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def user_recently_active(threshold=1.5):
+    """最近 threshold 秒内有鼠标/键盘输入，说明用户正在操作电脑。"""
+    try:
+        info = _LastInputInfo()
+        info.cbSize = ctypes.sizeof(info)
+        if not u32.GetLastInputInfo(ctypes.byref(info)):
+            return False
+        idle_ms = ctypes.windll.kernel32.GetTickCount() - int(info.dwTime)
+        return idle_ms < int(threshold * 1000)
+    except Exception:
+        return False
+
+
+def _force_foreground(hwnd):
+    previous = u32.GetForegroundWindow()
+    if int(previous or 0) == int(hwnd):
+        return previous
+    u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    foreground = u32.GetForegroundWindow()
+    foreground_thread = u32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+    current_thread = ctypes.windll.kernel32.GetCurrentThreadId()
+    attached = False
+    if foreground_thread and foreground_thread != current_thread:
+        attached = bool(u32.AttachThreadInput(current_thread, foreground_thread, True))
+    try:
+        u32.SetForegroundWindow(hwnd)
+        u32.BringWindowToTop(hwnd)
+        u32.SetFocus(hwnd)
+    finally:
+        if attached:
+            u32.AttachThreadInput(current_thread, foreground_thread, False)
+    time.sleep(0.25)
+    return previous
+
+
+def _real_key(vk, key_up=False):
+    # 真实键盘事件：微信的 @ 成员选择框只响应前台窗口的真实输入。
+    u32.keybd_event(vk, 0, 2 if key_up else 0, 0)
+
+
+def _real_unicode(text):
+    for character in text:
+        for unit in ([ord(character)] if ord(character) <= 0xFFFF else [
+                0xD800 + ((ord(character) - 0x10000) >> 10),
+                0xDC00 + ((ord(character) - 0x10000) & 0x3FF)]):
+            u32.keybd_event(0, unit, 4, 0)      # KEYEVENTF_UNICODE
+            u32.keybd_event(0, unit, 4 | 2, 0)
+
+
+def _mention_via_picker(hwnd, nickname):
+    """短暂激活微信，真实输入 @ 昵称并回车选中成员；失败则不发假 @。"""
+    previous = _force_foreground(hwnd)
+    try:
+        if int(u32.GetForegroundWindow() or 0) != int(hwnd):
+            return False
+        time.sleep(0.15)
+        # 用 Unicode 直接输入 @，避免中文输入法下 Shift+2 被拦截；
+        # 微信收到“@”字符才会弹出成员选择框。
+        _real_unicode("@")
+        time.sleep(0.6)            # 等成员选择框弹出
+        # 中英混排昵称 OCR 常只对一半；只输入最长的一段（中文或英文），
+        # 让选择框按这一段模糊命中，选中的仍是真实成员。
+        runs = re.findall(r"[㐀-鿿]+|[A-Za-z][A-Za-z0-9_.-]*", nickname)
+        usable = [run for run in runs if len(run) >= 2]
+        keyword = max(usable, key=len) if usable else nickname
+        _real_unicode(keyword)
+        time.sleep(0.6)            # 等候选过滤
+        _real_key(0x0D)            # 回车选中真实提及
+        _real_key(0x0D, key_up=True)
+        time.sleep(0.3)
+        return True
+    finally:
+        if previous and int(previous) != int(hwnd):
+            u32.SetForegroundWindow(previous)
+
+
+def _set_text_clipboard(text):
+    """把纯文本放进系统剪贴板，配合 WM_PASTE 保留换行和原始格式。"""
+    payload = (text or "").encode("utf-16-le") + b"\x00\x00"
+    opened = False
+    handle = None
+    pointer = None
+    locked = False
+    try:
+        for _ in range(8):
+            if u32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.05)
+        if not opened:
+            raise RuntimeError("系统剪贴板正被占用，请稍后重试")
+        if not u32.EmptyClipboard():
+            raise RuntimeError("无法更新系统剪贴板")
+        handle = k32.GlobalAlloc(_GMEM_MOVEABLE, len(payload))
+        if not handle:
+            raise RuntimeError("无法分配剪贴板内存")
+        pointer = k32.GlobalLock(handle)
+        if not pointer:
+            raise RuntimeError("无法写入剪贴板内存")
+        locked = True
+        ctypes.memmove(pointer, payload, len(payload))
+        k32.GlobalUnlock(handle)
+        locked = False
+        pointer = None
+        if not u32.SetClipboardData(_CF_UNICODETEXT, handle):
+            raise RuntimeError("微信无法读取文本剪贴板数据")
+        handle = None
+    finally:
+        if locked and handle:
+            k32.GlobalUnlock(handle)
+        if handle:
+            k32.GlobalFree(handle)
+        if opened:
+            u32.CloseClipboard()
+
+
 def fill_reply(instance_id, area, text, at_target=None):
     instance = resolve_instance(instance_id)
     if u32.IsIconic(instance.hwnd):
@@ -219,11 +341,16 @@ def fill_reply(instance_id, area, text, at_target=None):
     time.sleep(0.1)
     _press_ctrl_end(instance.hwnd)
     if at_target:
-        _type_text(instance.hwnd, "@" + at_target)
-        time.sleep(0.35)
-        _window_key(instance.hwnd, 0x0D)
-        time.sleep(0.20)
-    _type_text(instance.hwnd, text)
+        # 真实 @：短暂激活微信窗口，用真实按键触发成员选择框并回车选中，
+        # 之后恢复原前台窗口；激活失败则不带假 @。
+        _mention_via_picker(instance.hwnd, at_target)
+    # 逐字符 WM_CHAR 会把 \n 吞掉，字段挤成一行；多行文本改走剪贴板粘贴保留格式。
+    if "\n" in (text or ""):
+        _set_text_clipboard(text)
+        _post_message(instance.hwnd, _WM_PASTE, 0, 0)
+        time.sleep(0.15)
+    else:
+        _type_text(instance.hwnd, text)
 
 
 def _send_button_position(frame, area):

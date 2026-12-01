@@ -390,8 +390,9 @@ def _unread_component_centers(mask, minimum_side, maximum_side, minimum_area,
 
 def _numbered_avatar_unread_centers(frame, x0):
     _, width = frame.shape[:2]
+    # 角标只在头像右上角；窗口过宽会把名字旁的红色表情/图标误判成未读。
     left = max(0, int(x0 * 0.24))
-    right = min(width, int(x0 * 0.50))
+    right = min(width, int(x0 * 0.34))
     if right <= left:
         return []
     minimum_side = max(6, int(x0 * 0.025))

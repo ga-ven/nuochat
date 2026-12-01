@@ -79,6 +79,30 @@ def _same_current_row(title: str, current: str) -> bool:
     )
 
 
+_SYSTEM_PREVIEW = re.compile(r"撤回了一条消息|重新编辑|对方正在输入")
+
+
+def _row_title_line(ocr_rows, line_y, line_text):
+    """列表行内标题在上、预览在下：选中预览行时向上找回本行标题。"""
+    current_y, current_text = float(line_y), line_text
+    for _ in range(2):
+        upper = None
+        for row_y, text in ocr_rows:
+            gap = current_y - float(row_y)
+            if 10 <= gap <= 26 and text.strip():
+                if upper is None or gap < current_y - float(upper[0]):
+                    upper = (float(row_y), text.strip())
+        if upper is None:
+            break
+        cleaned = _clean_unread_title(upper[1])
+        if (not cleaned or _TIME_ONLY.fullmatch(cleaned)
+                or cleaned.startswith("[") or re.search(r"[:：]", cleaned)
+                or _SYSTEM_PREVIEW.search(cleaned)):
+            break
+        current_y, current_text = upper[0], cleaned
+    return current_y, current_text
+
+
 def match_unread_rows(badge_rows, ocr_rows, current_title: str, x0: int,
                       skip_system=True, only_title=None, include_current=False):
     tolerance = max(24, int(x0 * 0.12))
@@ -99,15 +123,17 @@ def match_unread_rows(badge_rows, ocr_rows, current_title: str, x0: int,
             cleaned = _clean_unread_title(row_text)
             if not cleaned or _TIME_ONLY.fullmatch(cleaned):
                 continue
-            # 红点附近可能先出现上一行的“发送者：预览”或红点数字，
-            # 跳过这些噪音，取第一个像会话名的行，否则整条未读会被丢弃。
-            if cleaned.startswith("[") or re.search(r"[:：]", cleaned):
+            # 红点附近可能先出现上一行的“发送者：预览”、红点数字或
+            # “你撤回了一条消息”这类系统预览，跳过噪音取会话名。
+            if (cleaned.startswith("[") or _SYSTEM_PREVIEW.search(cleaned)
+                    or re.search(r"[:：]", cleaned)):
                 continue
             title = cleaned
             chosen_y = row_y
             break
         if not title:
             continue
+        chosen_y, title = _row_title_line(ocr_rows, chosen_y, title)
         normalized = title_key(title)
         if only_title and normalized != title_key(only_title):
             continue
@@ -134,7 +160,9 @@ _REPLY_CODE_FENCE = re.compile(
 _REPLY_INLINE_CODE = re.compile(r"`[^`\n]+`")
 _REPLY_URL = re.compile(r"https?://[^\s<>\"'，。！？；：]+", re.IGNORECASE)
 _REPLY_SENTENCE_END = re.compile(
-    r"[。！？!?]+[”’」』）)\]]*|\.{1,3}(?=\s|$)[”’」』）)\]]*"
+    # 句末标点、中文逗号/顿号/分号/冒号、换行都算自然停顿；
+    # 聊天口语里大量用逗号断句，只看句号会让整段话变成一个气泡。
+    r"[。！？!?；;，,、：:～~\n]+[”’」』）)\]]*|\.{1,3}(?=\s|$)[”’」』）)\]]*"
 )
 _REPLY_ABBREVIATION = re.compile(
     r"(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|U\.S)\.$",
@@ -170,11 +198,12 @@ def _join_reply_parts(parts):
     for part in parts:
         if not joined:
             joined = part
-        elif re.search(r"[。！？!?；;：:][”’」』）)\]]*$", joined) \
-                and re.match(r"[\u3400-\u9fff“\"'“‘（(]", part):
-            joined += part
-        else:
-            joined += " " + part
+            continue
+        # 中文之间直接连写；只有英文/数字相邻时才补空格，避免聊天里冒出多余空格。
+        left = joined[-1] if joined else ""
+        right = part[0] if part else ""
+        ascii_pair = re.match(r"[A-Za-z0-9]", left) and re.match(r"[A-Za-z0-9]", right)
+        joined += (" " if ascii_pair else "") + part
     return re.sub(r"\n{3,}", "\n\n", joined).strip()
 
 
@@ -195,6 +224,53 @@ def _reply_sentence_pieces(text: str):
     tail = text[start:].strip()
     if tail:
         pieces.append(tail)
+    return pieces
+
+
+# 家教单原文的行标记：这些行连同后面的【字段】块要整体发送，不能被切断。
+_ORDER_LINE_RE = re.compile(
+    r"^\s*(?:【[HC][^\】]*】|🔥|🫐|【学生】|【时间】|【次数】|【薪酬】|【要求】|【内容】|【地点】)"
+)
+
+
+def _protected_order_spans(text):
+    """找出回复里嵌入的单子原文块，返回 [(start, end), ...]。
+
+    连续的【字段】行属于同一块；遇到第一个普通文字行（含空行）即结束。
+    """
+    lines = text.splitlines(keepends=True)
+    spans = []
+    offset = 0
+    block_start = None
+    for line in lines:
+        if _ORDER_LINE_RE.match(line):
+            if block_start is None:
+                block_start = offset
+        elif block_start is not None:
+            spans.append((block_start, offset))
+            block_start = None
+        offset += len(line)
+    if block_start is not None:
+        spans.append((block_start, len(text)))
+    return spans
+
+
+def _chat_pieces(text):
+    """切成普通语义片段 + 受保护的单子原文块。"""
+    spans = _protected_order_spans(text)
+    if not spans:
+        return _reply_sentence_pieces(text)
+    pieces = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            pieces.extend(_reply_sentence_pieces(text[cursor:start]))
+        block = text[start:end].strip()
+        if block:
+            pieces.append({"text": block, "protected": True})
+        cursor = end
+    if cursor < len(text):
+        pieces.extend(_reply_sentence_pieces(text[cursor:]))
     return pieces
 
 
@@ -229,48 +305,59 @@ def _split_long_reply_piece(piece: str, max_chars: int):
     return chunks
 
 
-def split_reply_chunks(text: str, max_chars=180, target_chars=96):
-    """把回复合并成自然的聊天气泡，只在长回复中按完整句子分段。"""
+def split_reply_chunks(text: str, max_chars=60, target_chars=34):
+    """把回复切成正常聊天的短气泡；单子原文块整体保留不切。"""
     reply = (text or "").strip()
     if not reply:
         return []
     max_chars = max(1, int(max_chars))
     target_chars = max(1, min(max_chars, int(target_chars)))
-    min_tail = max(12, min(30, target_chars // 3))
-    if len(reply) <= max_chars:
+    min_tail = max(6, min(16, target_chars // 3))
+    if len(reply) <= target_chars:
         return [reply]
 
-    pieces = _reply_sentence_pieces(reply)
+    # 单子原文（【H/【C/🔥/🫐 起始的连续字段块）是不可分割单元。
+    pieces = _chat_pieces(reply)
     if not pieces:
         return [reply]
-    groups = []
+    chunks = []
     current = []
     for piece in pieces:
-        current_text = _join_reply_parts(current)
-        candidate = _join_reply_parts(current + [piece])
+        protected = piece.get("protected") if isinstance(piece, dict) else False
+        piece_text = piece["text"] if isinstance(piece, dict) else piece
+        if protected:
+            # 单子块单独成条：先冲掉已攒的普通文字，再整块发出。
+            if current:
+                chunks.append(_join_reply_parts(current))
+                current = []
+            chunks.append(piece_text)
+            continue
+        candidate = _join_reply_parts(current + [piece_text])
         if current and len(candidate) > max_chars:
-            groups.append(current)
-            current = [piece]
-        elif current and len(current_text) >= target_chars and len(piece) >= min_tail:
-            groups.append(current)
-            current = [piece]
+            chunks.append(_join_reply_parts(current))
+            current = [piece_text]
+        elif current and len(_join_reply_parts(current)) >= target_chars:
+            chunks.append(_join_reply_parts(current))
+            current = [piece_text]
         else:
-            current.append(piece)
+            current.append(piece_text)
     if current:
-        groups.append(current)
+        chunks.append(_join_reply_parts(current))
 
-    chunks = []
-    for group in groups:
-        joined = _join_reply_parts(group)
-        if len(joined) <= max_chars:
-            chunks.append(joined)
+    # 受保护的单子块即使超过 max_chars 也整条保留，不按长度切断。
+    protected_texts = {p["text"] for p in pieces if isinstance(p, dict) and p.get("protected")}
+    result = []
+    for chunk in chunks:
+        if chunk in protected_texts or len(chunk) <= max_chars:
+            result.append(chunk)
         else:
-            chunks.extend(_split_long_reply_piece(joined, max_chars))
-    if len(chunks) > 1 and len(chunks[-1]) < min_tail:
-        merged = _join_reply_parts(chunks[-2:])
+            result.extend(_split_long_reply_piece(chunk, max_chars))
+    # 太短的尾巴并回上一条，避免「好的」「嗯嗯」单独占一个气泡。
+    if len(result) > 1 and len(result[-1]) < min_tail:
+        merged = _join_reply_parts(result[-2:])
         if len(merged) <= max_chars:
-            chunks[-2:] = [merged]
-    return chunks
+            result[-2:] = [merged]
+    return result
 
 
 def _tail_start(current_keys, previous_keys, window=3):

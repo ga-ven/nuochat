@@ -111,6 +111,7 @@ class SaveHarness(QMainWindow):
 
 
 class WorkflowDialogHarness(QMainWindow):
+    _update_unread_queue = CopilotWindow._update_unread_queue
     _open_workflow = CopilotWindow._open_workflow
     _refresh_workflow = CopilotWindow._refresh_workflow
     _workflow_selected = CopilotWindow._workflow_selected
@@ -198,6 +199,7 @@ class PromptTabHarness(QMainWindow):
         self._export_prompt_template = Mock()
         self._import_training_document = Mock()
         self._remove_training_document = Mock()
+        self._open_work_dir = Mock()
         self.setCentralWidget(self._prompt_tab())
 
 

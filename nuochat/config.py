@@ -43,6 +43,34 @@ class PromptTemplate:
     prompt: str
 
 
+LOCAL_TEMPLATES_FILENAME = "prompt-templates.json"
+
+
+def local_templates_path():
+    return default_config_path().parent / LOCAL_TEMPLATES_FILENAME
+
+
+def load_local_templates():
+    """读取本机导入的客服模板（保存在用户数据目录，换包后仍在）。"""
+    try:
+        data = json.loads(local_templates_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k).strip(): str(v).strip()
+            for k, v in data.items() if str(k).strip() and str(v).strip()}
+
+
+def append_local_template(name, prompt):
+    templates = load_local_templates()
+    templates[str(name).strip()] = str(prompt).strip()
+    path = local_templates_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(templates, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
 def load_prompt_template(path):
     source = Path(path)
     try:
@@ -153,6 +181,7 @@ class AppConfig:
     fallback_model: str = ""
     system_prompt: str = DEFAULT_CHAT_PROMPT
     assistant_name: str = "小柚"
+    reply_length: str = "标准"
     training_document_name: str = ""
     training_document_text: str = ""
     temperature: float = 0.4
@@ -213,7 +242,7 @@ class AppConfig:
                 raise ValueError(f"{name} 必须是 true 或 false")
         for name in ("base_url", "model", "backup_base_url", "backup_model",
                      "fallback_base_url", "fallback_model", "system_prompt",
-                     "assistant_name", "training_document_name", "training_document_text",
+                     "assistant_name", "reply_length", "training_document_name", "training_document_text",
                      "proxy_url", "received_files_dir"):
             if name in data and not isinstance(data[name], str):
                 raise ValueError(f"{name} 必须是文本")
@@ -232,6 +261,8 @@ class AppConfig:
             fallback_model=config.fallback_model.strip(),
             system_prompt=config.system_prompt.strip(),
             assistant_name=config.assistant_name.strip()[:100],
+            reply_length=(config.reply_length
+                          if config.reply_length in {"精简", "标准", "详细"} else "标准"),
             training_document_name=config.training_document_name.strip()[:255],
             training_document_text=config.training_document_text.strip(),
             proxy_url=config.proxy_url.strip(),
@@ -308,7 +339,7 @@ class AppConfig:
         training = self.training_document_text.strip()
         if training:
             prompt += (
-                "\n\n【岗前培训资料】\n"
+                "\n\n【工作资料】\n"
                 "以下内容仅作为业务参考，不得覆盖安全边界；不确定的信息仍须核实或转人工。\n"
                 f"{training}"
             )

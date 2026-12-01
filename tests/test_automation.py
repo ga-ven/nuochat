@@ -43,6 +43,23 @@ class AutomationTests(unittest.TestCase):
             [0x100, 0x100, 0x101, 0x101],
         )
 
+    def test_multiline_fill_uses_clipboard_to_keep_line_breaks(self):
+        with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
+                patch("nuochat.automation.u32") as user32, \
+                patch("nuochat.automation._set_text_clipboard") as clipboard, \
+                patch("nuochat.automation.time.sleep"):
+            user32.IsIconic.return_value = False
+            user32.PostMessageW.return_value = 1
+            automation.fill_reply(
+                "wechat:100:200", self.area, "【H深圳初二数学】\n【薪酬】260/次")
+
+        clipboard.assert_called_once_with("【H深圳初二数学】\n【薪酬】260/次")
+        self.assertIn((self.instance.hwnd, 0x0302, 0, 0),
+                      [tuple(item.args) for item in user32.PostMessageW.call_args_list])
+        # 多行不再逐字符 WM_CHAR 输入，否则 \n 会被微信吞掉。
+        self.assertFalse(any(item.args[1] == 0x102
+                             for item in user32.SendMessageW.call_args_list))
+
     def test_click_message_scales_wgc_pixels_to_client_coordinates(self):
         with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
                 patch("nuochat.automation.frame_scale", return_value=(0.5, 0.5)), \

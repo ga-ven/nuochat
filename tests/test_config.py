@@ -132,7 +132,7 @@ class ConfigTests(unittest.TestCase):
             path = Path(directory) / "nested" / "config.json"
             config = replace(
                 AppConfig(), model="local-model", auto_send=False, understand_images=True,
-                dark_mode=True, training_document_name="岗前培训.txt",
+                dark_mode=True, training_document_name="工作资料.txt",
                 training_document_text="收费必须核实。",
                 keep_display_awake_when_monitoring=True, pause_when_locked=False,
                 context_messages=24,
@@ -406,10 +406,10 @@ class ConfigTests(unittest.TestCase):
     def test_training_document_is_added_to_model_prompt(self):
         config = replace(
             AppConfig(), system_prompt="基础客服规则",
-            training_document_name="培训.txt", training_document_text="课程收费以运营方报价为准。",
+            training_document_name="工作资料.txt", training_document_text="课程收费以运营方报价为准。",
         )
         self.assertIn("基础客服规则", config.model_system_prompt)
-        self.assertIn("岗前培训资料", config.model_system_prompt)
+        self.assertIn("工作资料", config.model_system_prompt)
         self.assertIn("课程收费以运营方报价为准", config.model_system_prompt)
 
     def test_dpapi_round_trip(self):
