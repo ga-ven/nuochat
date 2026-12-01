@@ -336,21 +336,34 @@ def fill_reply(instance_id, area, text, at_target=None):
     instance = resolve_instance(instance_id)
     if u32.IsIconic(instance.hwnd):
         raise RuntimeError("微信窗口已最小化，请恢复窗口后再填入；程序不会自动弹出窗口")
-    relative_x, relative_y = _input_position(instance, area)
-    _click_client(instance, relative_x, relative_y)
-    time.sleep(0.1)
-    _press_ctrl_end(instance.hwnd)
-    if at_target:
-        # 真实 @：短暂激活微信窗口，用真实按键触发成员选择框并回车选中，
-        # 之后恢复原前台窗口；激活失败则不带假 @。
-        _mention_via_picker(instance.hwnd, at_target)
-    # 逐字符 WM_CHAR 会把 \n 吞掉，字段挤成一行；多行文本改走剪贴板粘贴保留格式。
-    if "\n" in (text or ""):
-        _set_text_clipboard(text)
-        _post_message(instance.hwnd, _WM_PASTE, 0, 0)
-        time.sleep(0.15)
-    else:
-        _type_text(instance.hwnd, text)
+    multiline = "\n" in (text or "")
+    # 多行文本必须真实 Ctrl+V：微信后台窗口不响应 WM_PASTE，
+    # 后台投递只会让输入框保持空白，后续找不到发送按钮。
+    # 与 @ 提及 / 文件发送一致：短暂激活微信，填完恢复原前台窗口。
+    previous_foreground = u32.GetForegroundWindow() if multiline else None
+    activated = False
+    try:
+        relative_x, relative_y = _input_position(instance, area)
+        _click_client(instance, relative_x, relative_y)
+        time.sleep(0.1)
+        _press_ctrl_end(instance.hwnd)
+        if at_target:
+            _mention_via_picker(instance.hwnd, at_target)
+        if multiline:
+            if previous_foreground != instance.hwnd:
+                _activate_window(instance.hwnd)
+                activated = True
+            _set_text_clipboard(text)
+            _send_ctrl_v()
+            time.sleep(0.15)
+        else:
+            _type_text(instance.hwnd, text)
+    finally:
+        if activated and previous_foreground and previous_foreground != instance.hwnd:
+            try:
+                _restore_foreground(previous_foreground)
+            except Exception:
+                pass
 
 
 def _send_button_position(frame, area):

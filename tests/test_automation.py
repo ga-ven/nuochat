@@ -43,20 +43,27 @@ class AutomationTests(unittest.TestCase):
             [0x100, 0x100, 0x101, 0x101],
         )
 
-    def test_multiline_fill_uses_clipboard_to_keep_line_breaks(self):
+    def test_multiline_fill_activates_and_uses_real_paste(self):
+        # 微信后台窗口不响应 WM_PASTE，多行必须短暂激活 + 真实 Ctrl+V。
         with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
                 patch("nuochat.automation.u32") as user32, \
                 patch("nuochat.automation._set_text_clipboard") as clipboard, \
+                patch("nuochat.automation._activate_window") as activate, \
+                patch("nuochat.automation._restore_foreground") as restore, \
+                patch("nuochat.automation._send_ctrl_v") as paste, \
                 patch("nuochat.automation.time.sleep"):
             user32.IsIconic.return_value = False
-            user32.PostMessageW.return_value = 1
+            user32.GetForegroundWindow.return_value = 0x9999
             automation.fill_reply(
                 "wechat:100:200", self.area, "【H深圳初二数学】\n【薪酬】260/次")
 
         clipboard.assert_called_once_with("【H深圳初二数学】\n【薪酬】260/次")
-        self.assertIn((self.instance.hwnd, 0x0302, 0, 0),
-                      [tuple(item.args) for item in user32.PostMessageW.call_args_list])
-        # 多行不再逐字符 WM_CHAR 输入，否则 \n 会被微信吞掉。
+        activate.assert_called_once_with(self.instance.hwnd)
+        paste.assert_called_once_with()
+        restore.assert_called_once_with(0x9999)
+        # 后台 WM_PASTE 不会被使用，否则粘贴不进输入框。
+        self.assertFalse(any(item.args[1] == 0x0302
+                             for item in user32.PostMessageW.call_args_list))
         self.assertFalse(any(item.args[1] == 0x102
                              for item in user32.SendMessageW.call_args_list))
 

@@ -10,7 +10,7 @@
 
 不想折腾 Python 环境的话，直接下载打包好的单文件版本：
 
-**[NuoChat糯聊-v0.4.70-windows-x64.exe](https://github.com/ga-ven/nuochat/releases/latest/download/NuoChat糯聊-v0.4.70-windows-x64.exe)**（Windows 10/11 x64，单文件版本）
+**[NuoChat糯聊-v0.4.71-windows-x64.exe](https://github.com/ga-ven/nuochat/releases/latest/download/NuoChat糯聊-v0.4.71-windows-x64.exe)**（Windows 10/11 x64，单文件版本）
 
 首次运行会把 `config.json`、`stats.json` 和 DPAPI 加密的 `secret.bin` 保存到固定的本机用户目录 `%LOCALAPPDATA%\NuoChat`，后续升级 EXE 会继续加载，不需要重新填写模型通道或 API Key。旧版本保存在程序目录或版本目录中的配置会在首次启动新版时自动迁移；可用环境变量 `NUOCHAT_HOME` 更换整个数据目录，或用 `NUOCHAT_CONFIG` 单独指定配置文件路径。
 
