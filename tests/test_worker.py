@@ -465,6 +465,102 @@ class WorkerTests(unittest.TestCase):
             "wechat:1:2", "Gaven ★", "新消息", lines, [],
         )
 
+    def test_real_mode_waits_past_cached_target_body_before_reply(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, auto_switch=True)
+        worker.instance_id = "wechat:1:2"
+        old_frame = np.zeros((200, 300, 3), dtype=np.uint8)
+        stale_frame = np.full((200, 300, 3), 100, dtype=np.uint8)
+        fresh_frame = np.full((200, 300, 3), 200, dtype=np.uint8)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(side_effect=[
+            (instance, old_frame, area),
+            (instance, stale_frame, area),
+            (instance, stale_frame, area),
+            (instance, fresh_frame, area),
+            (instance, fresh_frame, area),
+            (instance, fresh_frame, area),
+        ])
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.side_effect = [
+            "客户甲", "deep breath", "deep breath",
+        ]
+        worker._get_ocr.return_value.rows.return_value = [(100, "deep breath")]
+        lines = [MessageLine("in", "新消息", 20)]
+        worker._get_ocr.return_value.messages.return_value = lines
+        worker._generate_reply = Mock()
+        worker.message_hashes["deep breath"] = worker._body_digest(stale_frame, area)
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.automation.click_row"), \
+                patch("nuochat.worker.time.sleep"):
+            worker._scan_once()
+        self.assertTrue(any(
+            item.kwargs.get("previous_frame") is not None
+            for item in worker._snapshot.call_args_list
+        ))
+        worker._generate_reply.assert_called_once_with(
+            "wechat:1:2", "deep breath", "新消息", lines, [],
+        )
+
+    def test_real_mode_stale_cached_target_body_is_not_logged_as_unread(self):
+        worker = self.make_worker()
+        worker.config = replace(worker.config, auto_switch=True)
+        worker.instance_id = "wechat:1:2"
+        old_frame = np.zeros((200, 300, 3), dtype=np.uint8)
+        stale_frame = np.full((200, 300, 3), 100, dtype=np.uint8)
+        area = Mock(x0=150, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        worker._snapshot = Mock(side_effect=[
+            (instance, old_frame, area),
+            *[(instance, stale_frame, area) for _ in range(20)],
+        ])
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.side_effect = [
+            "客户甲", *(["deep breath"] * 20),
+        ]
+        worker._get_ocr.return_value.rows.return_value = [(100, "deep breath")]
+        worker._get_ocr.return_value.messages.return_value = [
+            MessageLine("in", "旧消息", 20),
+        ]
+        worker._generate_reply = Mock()
+        worker.message_hashes["deep breath"] = worker._body_digest(stale_frame, area)
+        logs = []
+        worker.signals.log.connect(lambda source, text: logs.append(text))
+        clock = iter(range(30))
+        with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
+                patch("nuochat.worker.automation.click_row"), \
+                patch("nuochat.worker.time.sleep"), \
+                patch("nuochat.worker.time.monotonic",
+                      side_effect=lambda: next(clock)):
+            worker._scan_once()
+        worker._generate_reply.assert_not_called()
+        self.assertFalse(any("已打开未读会话" in text for text in logs))
+        self.assertTrue(any("尚未刷新" in text for text in logs))
+
+    def test_wait_conversation_loaded_allows_slow_group_repaint(self):
+        worker = self.make_worker()
+        area = Mock(x0=0, x1=300, y_top=10, y_in=100)
+        instance = Mock(instance_id="wechat:1:2")
+        old_frame = np.zeros((200, 300, 3), dtype=np.uint8)
+        new_frame = np.full((200, 300, 3), 200, dtype=np.uint8)
+        baseline = worker._body_digest(old_frame, area)
+        worker._snapshot = Mock(side_effect=[
+            *[(instance, old_frame, area) for _ in range(6)],
+            *[(instance, new_frame, area) for _ in range(3)],
+        ])
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.return_value = "项目群（4）"
+        clock = iter(range(20))
+        with patch("nuochat.worker.time.sleep"), \
+                patch("nuochat.worker.time.monotonic",
+                      side_effect=lambda: next(clock)):
+            loaded = worker._wait_conversation_loaded(
+                "wechat:1:2", Mock(title="项目群（4）"), baseline, area,
+            )
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded[3], "项目群（4）")
+
     def test_real_mode_wrong_conversation_after_click_never_generates_reply(self):
         worker = self.make_worker()
         worker.config = replace(worker.config, auto_switch=True)
@@ -535,11 +631,12 @@ class WorkerTests(unittest.TestCase):
         worker._generate_reply = Mock()
         logs = []
         worker.signals.log.connect(lambda source, text: logs.append(text))
+        clock = iter(range(30))
         with patch("nuochat.worker.capture.find_unread_rows", return_value=[100]), \
                 patch("nuochat.worker.automation.click_row"), \
                 patch("nuochat.worker.time.sleep"), \
                 patch("nuochat.worker.time.monotonic",
-                      side_effect=[0, 1, 2, 3, 4, 5, 6, 7]):
+                      side_effect=lambda: next(clock)):
             worker._scan_once()
         worker._generate_reply.assert_not_called()
         self.assertNotIn("Gaven ★", worker.message_hashes)

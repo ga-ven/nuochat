@@ -257,6 +257,18 @@ class CaptureTests(unittest.TestCase):
         ], None))
         self.assertEqual(ocr.title(frame, area), "Gaven")
 
+    def test_title_ignores_wider_message_text_below_header(self):
+        frame = np.full((200, 1000, 3), 250, dtype=np.uint8)
+        area = Mock(y_top=180, y_pane=40, y_in=800, x0=300, x1=900)
+        title_box = [[90, 60], [450, 60], [450, 150], [90, 150]]
+        message_box = [[90, 210], [1500, 210], [1500, 270], [90, 270]]
+        ocr = WeChatOCR.__new__(WeChatOCR)
+        ocr.reader = Mock(return_value=([
+            (message_box, "为什么未读内容不刷新就不识别了", 0.99),
+            (title_box, "deep breath", 0.98),
+        ], None))
+        self.assertEqual(ocr.title(frame, area), "deep breath")
+
     def test_black_or_login_frame_is_rejected(self):
         self.assertIsNone(locate_chat_area(np.zeros((700, 1000, 3), dtype=np.uint8)))
 
@@ -381,6 +393,25 @@ class CaptureTests(unittest.TestCase):
         lines = ocr.messages(frame, area, group=True)
         self.assertEqual([line.sender for line in lines], ["张三", "李四"])
         self.assertEqual([line.text for line in lines], ["@小柚 请看第一条", "这是第二条"])
+
+    def test_group_messages_keep_dark_antialiased_text(self):
+        frame = np.full((300, 600, 3), 250, dtype=np.uint8)
+        cv2.putText(frame, "张三", (80, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5, (150, 150, 150), 1, cv2.LINE_AA)
+        cv2.putText(frame, "hello", (80, 62), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5, (30, 30, 30), 1, cv2.LINE_AA)
+        area = ChatArea(0, 0, 600, 290, (250, 250, 250), 0)
+        ocr = WeChatOCR.__new__(WeChatOCR)
+        ocr.reader = Mock(return_value=([
+            ([[80, 18], [150, 18], [150, 30], [80, 30]], "张三", 0.95),
+            ([[80, 42], [230, 42], [230, 62], [80, 62]], "hello", 0.95),
+        ], None))
+
+        lines = ocr.messages(frame, area, group=True)
+
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].sender, "张三")
+        self.assertEqual(lines[0].text, "hello")
 
     def test_image_messages_are_extracted_without_writing_files(self):
         frame = np.full((400, 600, 3), 235, dtype=np.uint8)

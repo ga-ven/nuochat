@@ -95,6 +95,9 @@ def _is_gray_sender_text(crop, bounds):
     gray = cv2.cvtColor(crop[top:bottom, left:right], cv2.COLOR_RGB2GRAY)
     if float(gray.mean()) > 125:
         ink = gray[gray < 215]
+        # 浅色主题里昵称是灰色，但中文黑字抗锯齿后的平均灰度也常超过 70；
+        # 阈值过低会把真实群消息误当成昵称丢掉，只留下图片。
+        return ink.size >= 3 and 140 <= float(ink.mean()) <= 210
     else:
         # 深色主题：昵称直接写在页面底色上，消息文字则被一圈略亮的
         # 气泡底色包住（微信里只差十几级灰）；先看外圈是否比页面亮。
@@ -111,7 +114,7 @@ def _is_gray_sender_text(crop, bounds):
         if around.size and float(np.median(around)) - page > 12:
             return False
         ink = gray[gray > 55]
-    return ink.size >= 3 and 70 <= float(ink.mean()) <= 210
+        return ink.size >= 3 and 70 <= float(ink.mean()) <= 210
 
 
 def _find_group_sender(crop, first_bubble, candidates, median_height, used):
@@ -252,8 +255,19 @@ class WeChatOCR:
             self.reader = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
 
     def title(self, frame, area):
-        bottom = max(1, int(area.y_top))
-        crop = frame[:bottom, area.x0:area.x1]
+        pane_top = getattr(area, "y_pane", 0)
+        if not isinstance(pane_top, int):
+            pane_top = 0
+        pane_top = max(0, min(frame.shape[0] - 1, pane_top))
+        y_in = getattr(area, "y_in", frame.shape[0])
+        if not isinstance(y_in, int):
+            y_in = frame.shape[0]
+        header_height = max(80, int((y_in - pane_top) * 0.12))
+        bottom = max(
+            pane_top + 1,
+            min(int(area.y_top), pane_top + header_height, frame.shape[0]),
+        )
+        crop = frame[pane_top:bottom, area.x0:area.x1]
         gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
         scale = 3 if crop.shape[0] <= 240 else 2
         enlarged = cv2.resize(gray, None, fx=scale, fy=scale,
@@ -262,9 +276,13 @@ class WeChatOCR:
         detected = []
         for box, text, score in result or []:
             bounds = _bounds(box)
-            if bounds and text.strip() and score >= 0.45:
-                left, top, right, lower = (value / scale for value in bounds)
-                detected.append((top, text.strip(), lower, left, right))
+            if not bounds or not text.strip() or score < 0.45:
+                continue
+            left, top, right, lower = (value / scale for value in bounds)
+            if not (0 <= left < right <= crop.shape[1]
+                    and 0 <= top < lower <= crop.shape[0]):
+                continue
+            detected.append((top, text.strip(), lower, left, right))
         lines = []
         for item in sorted(detected, key=lambda value: (value[0], value[3])):
             if lines and abs(lines[-1][0][0] - item[0]) <= 8:
@@ -290,7 +308,8 @@ class WeChatOCR:
                     continue
                 left = min(item[3] for item in cluster)
                 right = max(item[4] for item in cluster)
-                choices.append((left, right, text))
+                top = min(item[0] for item in cluster)
+                choices.append((left, right, text, top))
         if not choices:
             return ""
         # 微信标题通常靠聊天区左侧；右侧可能同时存在图标文字，不能按整行拼接。
@@ -302,7 +321,7 @@ class WeChatOCR:
             left_choices = [item for item in left_choices
                             if item[0] - leftmost <= title_zone]
             choices = left_choices
-        return max(choices, key=lambda item: (item[1] - item[0], len(item[2])))[2]
+        return min(choices, key=lambda item: (item[3], item[0]))[2]
 
     def rows(self, frame, x0, centers=None):
         height = frame.shape[0]

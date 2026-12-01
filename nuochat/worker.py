@@ -549,32 +549,43 @@ class CopilotWorker(QObject):
         bottom = max(top, min(height, int(area.y_in)))
         left = max(0, min(width, int(area.x0)))
         right = max(left, min(width, int(area.x1)))
+        if bottom <= top or right <= left:
+            left, right, top, bottom = 0, width, 0, height
         return hashlib.sha1(frame[top:bottom, left:right].tobytes()).digest()
 
-    def _wait_conversation_loaded(self, instance_id, candidate, baseline, area):
+    def _wait_conversation_loaded(self, instance_id, candidate, baseline, area,
+                                  known_digest=None):
         # 点选会话后微信先刷新标题栏、消息区仍停留在旧会话；必须等消息区
-        # 重绘并稳定后再读取，否则会把旧会话内容记到新会话名下。轮询只比
-        # 裁剪图哈希（抓帧很便宜），标题 OCR 只在内容稳定后复核一次。
-        deadline = time.monotonic() + 3.0
+        # 重绘并稳定后再读取，否则会把旧会话内容记到新会话名下。WGC 会缓存
+        # 最后一帧，等待画面变化时要显式越过缓存，稳定后再连续复核。
+        # 图片较多的群聊首次打开常超过 5 秒才重绘完成，等待过短会误报未刷新。
+        deadline = time.monotonic() + 10.0
         stable = None
         streak = 0
+        last_frame = None
         while time.monotonic() < deadline:
             time.sleep(0.10)
             try:
-                instance, frame, _ = self._snapshot(instance_id)
+                if last_frame is not None and stable is None:
+                    instance, frame, current_area = self._snapshot(
+                        instance_id, previous_frame=last_frame,
+                    )
+                else:
+                    instance, frame, current_area = self._snapshot(instance_id)
             except RuntimeError:
-                return None
-            body = self._body_digest(frame, area)
-            if body == baseline:
+                continue
+            last_frame = frame
+            body = self._body_digest(frame, current_area)
+            if body == baseline or body == known_digest:
                 stable, streak = None, 0
                 continue
             if body == stable:
                 streak += 1
                 if streak >= 2:
-                    actual = self._get_ocr().title(frame, area)
+                    actual = self._get_ocr().title(frame, current_area)
                     if not self._valid_title(candidate.title, actual):
                         return None
-                    return instance, frame, area, actual
+                    return instance, frame, current_area, actual
             else:
                 stable, streak = body, 0
         return None
@@ -599,6 +610,7 @@ class CopilotWorker(QObject):
                     return instance, frame, area, actual, ""
                 loaded = self._wait_conversation_loaded(
                     instance_id, candidate, baseline, area,
+                    known_digest=self.message_hashes.get(actual),
                 )
                 if loaded is None:
                     return None, frame, area, actual, "content"
@@ -949,11 +961,15 @@ class CopilotWorker(QObject):
         if not lines and not images:
             self.signals.status.emit(f"{title}：暂未识别到消息")
             return
+        digest = self._body_digest(frame, area)
+        previous_digest = self.message_hashes.get(title)
+        if switched and previous_digest is not None and digest == previous_digest:
+            self.signals.status.emit(f"{title}：未读内容尚未刷新，本轮跳过")
+            return
         if switched:
             self.signals.log.emit("系统", f"已打开未读会话：{title}")
-        digest = hashlib.sha1(frame[area.y_top:area.y_in].tobytes()).digest()
         first_visit = not memory.initialized
-        if digest == self.message_hashes.get(title):
+        if digest == previous_digest:
             self.signals.status.emit(f"监听中：{title}")
             return
         # 已发送内容只在本次发送后的短暂窗口内纠偏；确认新出现后立即释放，
