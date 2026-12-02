@@ -128,6 +128,32 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(dispatch.call_count, 2)
             self.assertIn("跳过 3 个（冷却/超限）", status2)
 
+    def test_configurable_group_and_order_limits_respect_hard_cap(self):
+        from nuochat.scheduler import (
+            GROUP_LIMIT_HARD, ORDER_LIMIT_HARD, Scheduler,
+        )
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            scheduler = Scheduler(TaskStore(Path(tmp) / "tasks.json"))
+            task = TaskConfig(id="c1", name="可配置", target_group="群",
+                              max_groups=GROUP_LIMIT_HARD + 50,
+                              max_orders=ORDER_LIMIT_HARD + 50)
+            scheduler.add(task)
+            dispatch = Mock()
+            scheduler.set_dispatch(dispatch)
+            from nuochat import scheduler as mod
+            original = mod.fetch_orders
+            mod.fetch_orders = lambda **kwargs: [f"单{i}" for i in range(100)]
+            try:
+                status, count = scheduler.run("c1")
+            finally:
+                mod.fetch_orders = original
+            # 硬上限生效：只有 1 个群，条数夹到 ORDER_LIMIT_HARD。
+            self.assertEqual(dispatch.call_count, 1)
+            self.assertEqual(len(dispatch.call_args.args[1]), ORDER_LIMIT_HARD)
+            self.assertIn(f"每群 {ORDER_LIMIT_HARD} 条", status)
+
     def test_legacy_single_group_still_works(self):
         task = TaskConfig(id="x", name="旧任务", target_group="老群")
         self.assertEqual(task.groups(), ("老群",))

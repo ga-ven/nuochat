@@ -32,8 +32,10 @@ FETCH_TIMEOUT = 20
 
 # 发单节奏：按微信个人号使用规范收紧——禁止自动化操作/营销骚扰，
 # 只能靠「少群 + 低频 + 长随机间隔」降低触发风控的概率，无法消除风险。
-BROADCAST_MAX_GROUPS = 3            # 单次任务最多发几个群，宁少勿多
-BROADCAST_MAX_ORDERS = 5            # 每个群最多发几条，超出的下次任务再发
+BROADCAST_MAX_GROUPS = 3            # 默认最多发几个群，宁少勿多
+BROADCAST_MAX_ORDERS = 5            # 默认每群最多发几条，超出的下次任务再发
+GROUP_LIMIT_HARD = 10               # 任务可设的群数硬上限，再高不建议
+ORDER_LIMIT_HARD = 20               # 任务可设的每群条数硬上限
 BROADCAST_OPEN_PAUSE = (3.0, 8.0)   # 打开群后到第一条之间的随机停顿（秒）
 BROADCAST_GAP = (15.0, 40.0)        # 同一群相邻两条之间的随机间隔（秒）
 BROADCAST_GROUP_GAP = (30.0, 90.0)  # 群与群之间的随机间隔（秒）
@@ -54,6 +56,7 @@ class TaskConfig:
     target_group: str = ""      # 旧版单群字段，保留兼容
     target_groups: tuple[str, ...] = ()  # 新版多群
     run_time: str = "09:00"     # 每天 HH:MM
+    max_groups: int = BROADCAST_MAX_GROUPS  # 单次任务最多发几个群
     max_orders: int = BROADCAST_MAX_ORDERS  # 每群最多发几条
     last_run: str = ""
     last_status: str = "未运行"
@@ -348,14 +351,17 @@ class Scheduler(QObject):
                 status = "未连接发单通道"
             else:
                 # 风控：群数设上限；同一群冷却期内的跳过；每群限量，多的留到下次。
-                limit = max(1, int(task.max_orders or BROADCAST_MAX_ORDERS))
+                limit = max(1, min(ORDER_LIMIT_HARD,
+                                   int(task.max_orders or BROADCAST_MAX_ORDERS)))
                 batch = orders[:limit]
+                group_limit = max(1, min(GROUP_LIMIT_HARD,
+                                         int(task.max_groups or BROADCAST_MAX_GROUPS)))
                 now_ts = time.monotonic()
                 groups = list(dict.fromkeys(g for g in task.groups() if g))
                 eligible = [
                     g for g in groups
                     if now_ts - self._group_sent_at.get(g, 0) >= GROUP_COOLDOWN_SECONDS
-                ][:BROADCAST_MAX_GROUPS]
+                ][:group_limit]
                 skipped = [g for g in groups if g not in eligible]
                 if not eligible:
                     status = "目标群均在冷却期，本次跳过"
