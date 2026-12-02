@@ -208,6 +208,8 @@ class Scheduler(QObject):
         self._state: dict[str, TaskState] = {}
         self._dispatch: Callable[[str, list[str]], None] | None = None
         self._fetch: Callable[[str], dict] | None = None
+        self._busy_checker: Callable[[], bool] | None = None
+        self._deferred: set[str] = set()   # 因自动回复未完成而推迟的任务
         self.timer = QTimer(self)
         self.timer.setInterval(60_000)
         self.timer.timeout.connect(self.tick)
@@ -220,6 +222,13 @@ class Scheduler(QObject):
     def set_fetcher(self, fetcher: Callable[[str], dict]) -> None:
         """注入抓包函数以便测试。"""
         self._fetch = fetcher
+
+    def set_busy_checker(self, checker: Callable[[], bool]) -> None:
+        """设置忙碌检查：自动回复还没发完时返回 True，定时任务让路。"""
+        self._busy_checker = checker
+
+    def is_busy(self) -> bool:
+        return bool(self._busy_checker and self._busy_checker())
 
     def tasks(self) -> list[TaskConfig]:
         return list(self._tasks)
@@ -260,12 +269,42 @@ class Scheduler(QObject):
             return
         self._last_minute = minute
         current = now.strftime("%H:%M")
+        busy = self.is_busy()
         for task in self._tasks:
             if not task.enabled or task.run_time != current:
                 continue
             if task.last_run[:10] == now.date().isoformat():
                 continue
+            if busy:
+                # 自动回复优先：等它全部发完再跑，不标记 last_run，
+                # 下一分钟继续检查（run_time 只匹配一分钟，故单独登记延迟队列）。
+                self._defer(task)
+                continue
             self.run(task.id)
+        self._retry_deferred(busy)
+
+    def _defer(self, task: TaskConfig) -> None:
+        """自动回复未完成：登记推迟，状态提示等待。"""
+        self._deferred.add(task.id)
+        updated = replace(task, last_status="等待自动回复完成")
+        self.update(updated)
+        state = self.state(task.id)
+        state.message = "等待自动回复完成"
+        self.signals.message.emit(f"{task.name}：自动回复未完成，已推迟等待")
+
+    def _retry_deferred(self, busy: bool) -> None:
+        """自动回复完成后补跑被推迟的任务。"""
+        if busy or not self._deferred:
+            return
+        pending = list(self._deferred)
+        self._deferred.clear()
+        for task_id in pending:
+            task = next((item for item in self._tasks if item.id == task_id), None)
+            if not task or not task.enabled:
+                continue
+            if task.last_run[:10] == date.today().isoformat():
+                continue
+            self.run(task_id)
 
     def run(self, task_id: str) -> tuple[str, int]:
         """立即执行一条任务，返回 (状态, 单子数)。"""
@@ -275,6 +314,10 @@ class Scheduler(QObject):
         state = self.state(task_id)
         if state.running:
             return "正在运行", 0
+        if self.is_busy():
+            # 自动回复优先：所有入口（定时/手动）都先让路。
+            self._defer(task)
+            return "等待自动回复完成", 0
         state.running = True
         state.message = "抓取中"
         self.signals.task_started.emit(task_id)

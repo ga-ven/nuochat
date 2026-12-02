@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 from nuochat.scheduler import (
     TaskConfig, TaskStore, fetch_orders, new_task_id,
@@ -100,6 +101,49 @@ class SchedulerTests(unittest.TestCase):
         task = TaskConfig(id="x", name="t")
         self.assertEqual(task.max_orders, BROADCAST_MAX_ORDERS)
         self.assertGreaterEqual(BROADCAST_MAX_ORDERS, 1)
+
+    def test_busy_auto_reply_defers_then_retries(self):
+        """自动回复未完成时不发单，完成后补跑。"""
+        from nuochat.scheduler import Scheduler
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            scheduler = Scheduler(TaskStore(Path(tmp) / "tasks.json"))
+            task = TaskConfig(id="t1", name="优先测试", max_orders=10)
+            scheduler.add(task)
+            dispatch = Mock()
+            scheduler.set_dispatch(dispatch)
+            busy = {"value": True}
+            scheduler.set_busy_checker(lambda: busy["value"])
+
+            status, count = scheduler.run("t1")
+            self.assertEqual(status, "等待自动回复完成")
+            dispatch.assert_not_called()
+            self.assertIn("t1", scheduler._deferred)
+
+            busy["value"] = False
+            from nuochat import scheduler as mod
+            original = mod.fetch_orders
+            mod.fetch_orders = lambda **kwargs: ["单A"]
+            try:
+                scheduler._retry_deferred(False)
+            finally:
+                mod.fetch_orders = original
+            dispatch.assert_called_once_with("", ["单A"])
+            self.assertNotIn("t1", scheduler._deferred)
+
+    def test_tick_skips_paused_task(self):
+        from nuochat.scheduler import Scheduler
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            scheduler = Scheduler(TaskStore(Path(tmp) / "tasks.json"))
+            scheduler.add(TaskConfig(id="p1", name="暂停任务", enabled=False,
+                                     run_time="09:30"))
+            run = Mock()
+            scheduler.run = run
+            scheduler.tick(datetime(2026, 12, 2, 9, 30))
+            run.assert_not_called()
 
     def test_run_dispatches_only_up_to_max_orders(self):
         from nuochat.scheduler import Scheduler

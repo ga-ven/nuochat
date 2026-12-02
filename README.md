@@ -10,7 +10,7 @@
 
 不想折腾 Python 环境的话，直接下载打包好的单文件版本：
 
-**[NuoChat糯聊-v0.4.75-windows-x64.exe](https://github.com/ga-ven/nuochat/releases/latest/download/NuoChat糯聊-v0.4.75-windows-x64.exe)**（Windows 10/11 x64，单文件版本）
+**[NuoChat糯聊-v0.4.76-windows-x64.exe](https://github.com/ga-ven/nuochat/releases/latest/download/NuoChat糯聊-v0.4.76-windows-x64.exe)**（Windows 10/11 x64，单文件版本）
 
 首次运行会把 `config.json`、`stats.json` 和 DPAPI 加密的 `secret.bin` 保存到固定的本机用户目录 `%LOCALAPPDATA%\NuoChat`，后续升级 EXE 会继续加载，不需要重新填写模型通道或 API Key。旧版本保存在程序目录或版本目录中的配置会在首次启动新版时自动迁移；可用环境变量 `NUOCHAT_HOME` 更换整个数据目录，或用 `NUOCHAT_CONFIG` 单独指定配置文件路径。
 
@@ -249,6 +249,8 @@ OCR 和内容解析在本机执行；生成回复时，选中的会话上下文�
 - 执行：每天 `HH:MM`，每分钟检查一次，同一天只跑一次；也可点「立即运行」手动触发。
 - 发送节奏（降低风控特征）：打开群后随机停顿 1.5–4 秒，每条之间随机间隔 4–10 秒，
   单次最多 10 条（可在任务里调），超出的留给下次任务，不做固定间隔刷屏。
+- **自动回复优先**：有待发的自动回复时，定时任务一律让路并等待；自动回复全部发完后
+  自动补跑，不会和自动回复抢微信窗口。暂停的任务不会执行（定时和手动都不跑）。
 - 锁屏或找不到群时会跳过，不会误发。
 
 任务配置保存在应用数据目录的 `tasks.json`（与 `config.json` 同目录），不随 EXE 分发。发单需要选中微信窗口并开启监听。

@@ -208,6 +208,9 @@ class CopilotWindow(QMainWindow):
         self.window_borders = WindowBorderManager(self)
         self.scheduler = Scheduler(parent=self)
         self.scheduler.set_dispatch(self._dispatch_broadcast)
+        # 自动回复优先：有待发的自动回复时，定时任务让路。
+        self.scheduler.set_busy_checker(
+            lambda: bool(getattr(self.worker, "pending_sends", None)))
         self.scheduler.signals.task_started.connect(self._task_started)
         self.scheduler.signals.task_finished.connect(self._task_finished)
         self.scheduler.signals.message.connect(
@@ -1228,6 +1231,11 @@ class CopilotWindow(QMainWindow):
         self._refresh_task_cards()
 
     def _run_task_now(self, task_id):
+        task = next((t for t in self.scheduler.tasks() if t.id == task_id), None)
+        if task and not task.enabled:
+            QMessageBox.information(
+                self, "任务已暂停", "请先打开任务开关再运行。")
+            return
         self.scheduler.run(task_id)
         self._refresh_task_cards()
 
