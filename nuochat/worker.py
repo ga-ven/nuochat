@@ -244,6 +244,7 @@ class CopilotWorker(QObject):
         self.guard = ReplyGuard()
         self.order_source = OrderSource()
         self._last_match_source = "local"
+        self._last_broadcast_at = 0.0   # 上次群发结束时间，用于群间间隔
         self.llm = LLMClient()
         self.content = ContentResolver(self.config)
         self.delivery_root = default_generated_files_dir()
@@ -1724,8 +1725,15 @@ class CopilotWorker(QObject):
             self.signals.log.emit("定时任务", f"{group}：{detail}")
             self.signals.broadcast_result.emit(group, detail, 0)
             return
-        # 打开群后先随机停顿，不要一到就发；间隔也随机化，避免机器式固定节奏。
-        from .scheduler import BROADCAST_GAP, BROADCAST_OPEN_PAUSE
+        # 风控：群与群之间拉开随机间隔；打开群后再停顿；每条之间长随机间隔。
+        from .scheduler import (
+            BROADCAST_GAP, BROADCAST_GROUP_GAP, BROADCAST_OPEN_PAUSE,
+        )
+        if self._last_broadcast_at:
+            elapsed = time.monotonic() - self._last_broadcast_at
+            wait = random.uniform(*BROADCAST_GROUP_GAP) - elapsed
+            if wait > 0:
+                time.sleep(wait)
         time.sleep(random.uniform(*BROADCAST_OPEN_PAUSE))
         sent = 0
         for index, order in enumerate(orders):
@@ -1747,6 +1755,7 @@ class CopilotWorker(QObject):
             except Exception as error:
                 self.signals.log.emit("定时任务", f"{group}：第 {sent + 1} 条发送失败（{error}）")
                 break
+        self._last_broadcast_at = time.monotonic()
         status = f"已发送 {sent}/{len(orders)} 条"
         self.signals.log.emit("定时任务", f"{group}：{status}")
         self.signals.status.emit(f"定时任务：{group} {status}")

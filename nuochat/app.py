@@ -32,7 +32,8 @@ from .power import (
 from .training import MAX_TRAINING_CHARS, load_training_document
 from .workdata import ensure_work_dir, work_dir
 from .scheduler import (
-    DEFAULT_SOURCE, Scheduler, TaskConfig, new_task_id,
+    BROADCAST_MAX_GROUPS, BROADCAST_MAX_ORDERS, DEFAULT_SOURCE,
+    Scheduler, TaskConfig, new_task_id,
 )
 from .window_border import WindowBorderManager, instance_icon
 from .worker import CopilotWorker
@@ -1125,7 +1126,12 @@ class CopilotWindow(QMainWindow):
 
         intro = QLabel(
             "按设定时间抓取家教单并自动发到指定群。单子原文直接发送，不经过模型改写；"
-            "失败或锁屏会跳过，不会误发到别的会话。"
+            "失败或锁屏会跳过，不会误发到别的会话。\n"
+            f"【风控提示】微信《个人账号使用规范》8.2.1.6 禁止第三方自动化操作微信、"
+            f"8.1.2.4 禁止发送营销骚扰信息，违者可能被限功能或封号。本工具只模拟界面操作、"
+            f"不破解协议，但自动化+营销内容+多群仍有风险，无法保证不触发。"
+            f"已限制：最多 {BROADCAST_MAX_GROUPS} 个群、每群 {BROADCAST_MAX_ORDERS} 条、"
+            f"同群冷却 1 小时、间隔随机拉长。请自行斟酌是否使用。"
         )
         intro.setObjectName("hint")
         intro.setWordWrap(True)
@@ -1283,14 +1289,17 @@ class CopilotWindow(QMainWindow):
         city_id.setValue(task.city_id if task else 196)
         today_only = QCheckBox("只发今日新单")
         today_only.setChecked(task.today_only if task else True)
-        group = QLineEdit(task.target_group if task else "")
-        group.setPlaceholderText("完整的群名，例如：家教自动发单测试群")
+        group = QPlainTextEdit("\n".join(task.groups()) if task else "")
+        group.setPlaceholderText(
+            "每行一个完整群名。建议不超过 3 个群——群越多越容易触发风控。")
+        group.setMaximumHeight(90)
         run_time = QLineEdit(task.run_time if task else "09:00")
         run_time.setPlaceholderText("每天执行时间，格式 HH:MM")
         max_orders = QSpinBox()
-        max_orders.setRange(1, 50)
-        max_orders.setValue(task.max_orders if task else 10)
-        max_orders.setToolTip("单次最多发几条，避免短时间刷屏；剩余留给下次")
+        max_orders.setRange(1, BROADCAST_MAX_ORDERS)
+        max_orders.setValue(task.max_orders if task else BROADCAST_MAX_ORDERS)
+        max_orders.setToolTip(
+            f"每个群最多发几条（上限 {BROADCAST_MAX_ORDERS}），剩余留给下次；宁少勿多")
         form.addRow("任务名称", name)
         form.addRow("来源页面", source)
         form.addRow("城市名称", city_name)
@@ -1311,6 +1320,10 @@ class CopilotWindow(QMainWindow):
 
         def on_save():
             from dataclasses import replace
+            groups = tuple(
+                line.strip() for line in group.toPlainText().splitlines()
+                if line.strip()
+            )[:BROADCAST_MAX_GROUPS]
             new = TaskConfig(
                 id=task.id if task else new_task_id(),
                 name=name.text().strip() or "未命名任务",
@@ -1319,7 +1332,8 @@ class CopilotWindow(QMainWindow):
                 city_id=int(city_id.value()),
                 city_name=city_name.text().strip(),
                 today_only=today_only.isChecked(),
-                target_group=group.text().strip(),
+                target_groups=groups,
+                target_group=groups[0] if groups else "",
                 run_time=run_time.text().strip() or "09:00",
                 max_orders=int(max_orders.value()),
                 last_run=task.last_run if task else "",

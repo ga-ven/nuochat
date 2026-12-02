@@ -93,6 +93,46 @@ class SchedulerTests(unittest.TestCase):
         self.assertIn("仅今日", text)
         self.assertIn("家教自动发单测试群", text)
 
+    def test_multi_groups_dispatch_with_cap_and_cooldown(self):
+        from nuochat.scheduler import (
+            BROADCAST_MAX_GROUPS, GROUP_COOLDOWN_SECONDS, Scheduler,
+        )
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            scheduler = Scheduler(TaskStore(Path(tmp) / "tasks.json"))
+            groups = [f"群{i}" for i in range(BROADCAST_MAX_GROUPS + 2)]
+            task = TaskConfig(id="g1", name="多群", target_groups=tuple(groups),
+                              max_orders=5)
+            scheduler.add(task)
+            dispatch = Mock()
+            scheduler.set_dispatch(dispatch)
+            from nuochat import scheduler as mod
+            original = mod.fetch_orders
+            mod.fetch_orders = lambda **kwargs: ["单A"]
+            try:
+                status, count = scheduler.run("g1")
+            finally:
+                mod.fetch_orders = original
+            self.assertEqual(dispatch.call_count, BROADCAST_MAX_GROUPS)
+            self.assertIn(f"已发 {BROADCAST_MAX_GROUPS} 个群", status)
+            self.assertIn("跳过 2 个", status)
+            # 再跑一次：已发的 3 个群在冷却期，只剩没发过的 2 个群补发。
+            dispatch.reset_mock()
+            from nuochat import scheduler as mod2
+            mod2.fetch_orders = lambda **kwargs: ["单A"]
+            try:
+                status2, _ = scheduler.run("g1")
+            finally:
+                mod2.fetch_orders = original
+            self.assertEqual(dispatch.call_count, 2)
+            self.assertIn("跳过 3 个（冷却/超限）", status2)
+
+    def test_legacy_single_group_still_works(self):
+        task = TaskConfig(id="x", name="旧任务", target_group="老群")
+        self.assertEqual(task.groups(), ("老群",))
+        self.assertIn("老群", task.display_command())
+
     def test_new_task_id_unique(self):
         self.assertNotEqual(new_task_id(), new_task_id())
 
@@ -109,7 +149,8 @@ class SchedulerTests(unittest.TestCase):
         QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
             scheduler = Scheduler(TaskStore(Path(tmp) / "tasks.json"))
-            task = TaskConfig(id="t1", name="优先测试", max_orders=10)
+            task = TaskConfig(id="t1", name="优先测试", max_orders=10,
+                              target_group="测试群")
             scheduler.add(task)
             dispatch = Mock()
             scheduler.set_dispatch(dispatch)
@@ -129,7 +170,7 @@ class SchedulerTests(unittest.TestCase):
                 scheduler._retry_deferred(False)
             finally:
                 mod.fetch_orders = original
-            dispatch.assert_called_once_with("", ["单A"])
+            dispatch.assert_called_once_with("测试群", ["单A"])
             self.assertNotIn("t1", scheduler._deferred)
 
     def test_tick_skips_paused_task(self):
@@ -153,7 +194,7 @@ class SchedulerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             scheduler = Scheduler(TaskStore(Path(tmp) / "tasks.json"))
             task = TaskConfig(id="t1", name="限制测试", max_orders=2,
-                              city_name="深圳市")
+                              city_name="深圳市", target_group="测试群")
             scheduler.add(task)
             fetcher = Mock(return_value={"data": [], "total": 0})
             scheduler.set_fetcher(fetcher)
@@ -167,7 +208,7 @@ class SchedulerTests(unittest.TestCase):
                 status, count = scheduler.run("t1")
             finally:
                 mod.fetch_orders = original
-            dispatch.assert_called_once_with("", ["单1", "单2"])
+            dispatch.assert_called_once_with("测试群", ["单1", "单2"])
             self.assertIn("剩余 3 条", status)
             self.assertEqual(count, 5)
 

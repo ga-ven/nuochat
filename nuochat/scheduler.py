@@ -12,6 +12,7 @@ import json
 import secrets
 import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field, replace
@@ -29,10 +30,14 @@ PAGE_LIMIT = 100
 MAX_PAGES = 3
 FETCH_TIMEOUT = 20
 
-# 发单节奏：降低自动化特征，避免固定间隔刷屏触发风控。
-BROADCAST_MAX_ORDERS = 10          # 单次最多发几条，超出的下次任务再发
-BROADCAST_OPEN_PAUSE = (1.5, 4.0)  # 打开群后到第一条之间的随机停顿（秒）
-BROADCAST_GAP = (4.0, 10.0)        # 相邻两条之间的随机间隔（秒）
+# 发单节奏：按微信个人号使用规范收紧——禁止自动化操作/营销骚扰，
+# 只能靠「少群 + 低频 + 长随机间隔」降低触发风控的概率，无法消除风险。
+BROADCAST_MAX_GROUPS = 3            # 单次任务最多发几个群，宁少勿多
+BROADCAST_MAX_ORDERS = 5            # 每个群最多发几条，超出的下次任务再发
+BROADCAST_OPEN_PAUSE = (3.0, 8.0)   # 打开群后到第一条之间的随机停顿（秒）
+BROADCAST_GAP = (15.0, 40.0)        # 同一群相邻两条之间的随机间隔（秒）
+BROADCAST_GROUP_GAP = (30.0, 90.0)  # 群与群之间的随机间隔（秒）
+GROUP_COOLDOWN_SECONDS = 3600       # 同一群至少间隔 1 小时才允许再次群发
 
 
 @dataclass(frozen=True)
@@ -46,18 +51,26 @@ class TaskConfig:
     city_id: int = 196          # 深圳市
     city_name: str = "深圳市"
     today_only: bool = True
-    target_group: str = ""
+    target_group: str = ""      # 旧版单群字段，保留兼容
+    target_groups: tuple[str, ...] = ()  # 新版多群
     run_time: str = "09:00"     # 每天 HH:MM
-    max_orders: int = BROADCAST_MAX_ORDERS  # 单次最多发几条
+    max_orders: int = BROADCAST_MAX_ORDERS  # 每群最多发几条
     last_run: str = ""
     last_status: str = "未运行"
     last_count: int = 0
 
+    def groups(self) -> tuple[str, ...]:
+        """兼容旧配置：新字段为空时用旧的单群字段。"""
+        if self.target_groups:
+            return tuple(self.target_groups)
+        return (self.target_group,) if self.target_group else ()
+
     def display_command(self) -> str:
+        groups = "、".join(self.groups()) or "未指定群"
         parts = [
             "抓取 " + (self.city_name or "全部城市"),
             "仅今日" if self.today_only else "全部日期",
-            "→ " + (self.target_group or "未指定群"),
+            "→ " + groups,
         ]
         return " · ".join(parts)
 
@@ -210,6 +223,7 @@ class Scheduler(QObject):
         self._fetch: Callable[[str], dict] | None = None
         self._busy_checker: Callable[[], bool] | None = None
         self._deferred: set[str] = set()   # 因自动回复未完成而推迟的任务
+        self._group_sent_at: dict[str, float] = {}  # 群 -> 上次发单时间戳
         self.timer = QTimer(self)
         self.timer.setInterval(60_000)
         self.timer.timeout.connect(self.tick)
@@ -333,13 +347,27 @@ class Scheduler(QObject):
             elif not self._dispatch:
                 status = "未连接发单通道"
             else:
-                # 单次限量，剩下的留给下一轮；降低短时间刷屏的风控特征。
+                # 风控：群数设上限；同一群冷却期内的跳过；每群限量，多的留到下次。
                 limit = max(1, int(task.max_orders or BROADCAST_MAX_ORDERS))
                 batch = orders[:limit]
-                self._dispatch(task.target_group, batch)
-                status = "已发送"
-                if len(orders) > limit:
-                    status += f"（本次 {limit} 条，剩余 {len(orders) - limit} 条）"
+                now_ts = time.monotonic()
+                groups = list(dict.fromkeys(g for g in task.groups() if g))
+                eligible = [
+                    g for g in groups
+                    if now_ts - self._group_sent_at.get(g, 0) >= GROUP_COOLDOWN_SECONDS
+                ][:BROADCAST_MAX_GROUPS]
+                skipped = [g for g in groups if g not in eligible]
+                if not eligible:
+                    status = "目标群均在冷却期，本次跳过"
+                else:
+                    for group in eligible:
+                        self._dispatch(group, batch)
+                        self._group_sent_at[group] = time.monotonic()
+                    status = f"已发 {len(eligible)} 个群"
+                    if skipped:
+                        status += f"，跳过 {len(skipped)} 个（冷却/超限）"
+                    if len(orders) > limit:
+                        status += f"（每群 {limit} 条，剩余 {len(orders) - limit} 条）"
             updated = replace(
                 task,
                 last_run=datetime.now().isoformat(timespec="seconds"),
