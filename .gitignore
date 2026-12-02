@@ -13,6 +13,8 @@ config.json
 config.json.*
 stats.json
 stats.json.*
+tasks.json
+tasks.json.*
 .env
 secret.bin
 .nuochat.lock
