@@ -60,12 +60,29 @@ class AutomationTests(unittest.TestCase):
         clipboard.assert_called_once_with("【H深圳初二数学】\n【薪酬】260/次")
         activate.assert_called_once_with(self.instance.hwnd)
         paste.assert_called_once_with()
-        restore.assert_called_once_with(0x9999)
+        # 填充阶段不能恢复前台：否则随后 send_filled_reply 抓不到发送按钮。
+        restore.assert_not_called()
         # 后台 WM_PASTE 不会被使用，否则粘贴不进输入框。
         self.assertFalse(any(item.args[1] == 0x0302
                              for item in user32.PostMessageW.call_args_list))
         self.assertFalse(any(item.args[1] == 0x102
                              for item in user32.SendMessageW.call_args_list))
+        automation._pending_foreground_restore = None
+
+    def test_multiline_foreground_restored_after_send(self):
+        with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
+                patch("nuochat.automation.u32") as user32, \
+                patch("nuochat.automation._restore_foreground") as restore, \
+                patch("nuochat.automation.grab", return_value=(np.zeros((600, 1000, 3), np.uint8), None)), \
+                patch("nuochat.automation._send_button_position", return_value=(900, 500)), \
+                patch("nuochat.automation._click_client_sync"), \
+                patch("nuochat.automation.time.sleep"):
+            user32.IsIconic.return_value = False
+            automation._pending_foreground_restore = 0x9999
+            automation.send_filled_reply("wechat:100:200", self.area)
+
+        restore.assert_called_once_with(0x9999)
+        self.assertIsNone(automation._pending_foreground_restore)
 
     def test_click_message_scales_wgc_pixels_to_client_coordinates(self):
         with patch("nuochat.automation.resolve_instance", return_value=self.instance), \

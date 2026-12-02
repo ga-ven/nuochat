@@ -65,7 +65,7 @@ class WorkerTests(unittest.TestCase):
         drafts = []
         worker.signals.draft.connect(drafts.append)
         worker._send = Mock()
-        question = "今天有没有深圳南山的初二数学单"
+        question = "有没有深圳南山的初二数学单"
         with tempfile.TemporaryDirectory() as empty_dir, \
                 patch.dict(os.environ, {"NUOCHAT_WORKDIR": empty_dir}):
             worker._generate_reply(

@@ -53,6 +53,10 @@ u32.AttachThreadInput.restype = wintypes.BOOL
 _CF_HDROP = 15
 _CF_UNICODETEXT = 13
 _GMEM_MOVEABLE = 0x0002
+
+# 多行文本粘贴需要临时激活微信，真正发送发生在 send_filled_reply，
+# 因此恢复前台要延到发送之后；这里暂存「激活前的前台窗口」。
+_pending_foreground_restore = None
 _WM_PASTE = 0x0302
 _KEYEVENTF_KEYUP = 0x0002
 _INPUT_KEYBOARD = 1
@@ -332,16 +336,29 @@ def _set_text_clipboard(text):
             u32.CloseClipboard()
 
 
+def _restore_pending_foreground():
+    """发送完成后把前台还给原本的窗口；没有待恢复项时什么都不做。"""
+    global _pending_foreground_restore
+    previous = _pending_foreground_restore
+    _pending_foreground_restore = None
+    if previous:
+        try:
+            _restore_foreground(previous)
+        except Exception:
+            pass
+
+
 def fill_reply(instance_id, area, text, at_target=None):
+    global _pending_foreground_restore
     instance = resolve_instance(instance_id)
     if u32.IsIconic(instance.hwnd):
         raise RuntimeError("微信窗口已最小化，请恢复窗口后再填入；程序不会自动弹出窗口")
     multiline = "\n" in (text or "")
     # 多行文本必须真实 Ctrl+V：微信后台窗口不响应 WM_PASTE，
     # 后台投递只会让输入框保持空白，后续找不到发送按钮。
-    # 与 @ 提及 / 文件发送一致：短暂激活微信，填完恢复原前台窗口。
+    # 注意：填完不能立刻恢复前台，否则 send_filled_reply 抓不到发送按钮；
+    # 前台恢复延到 send_filled_reply 真正发送之后。
     previous_foreground = u32.GetForegroundWindow() if multiline else None
-    activated = False
     try:
         relative_x, relative_y = _input_position(instance, area)
         _click_client(instance, relative_x, relative_y)
@@ -352,18 +369,16 @@ def fill_reply(instance_id, area, text, at_target=None):
         if multiline:
             if previous_foreground != instance.hwnd:
                 _activate_window(instance.hwnd)
-                activated = True
+                _pending_foreground_restore = previous_foreground
             _set_text_clipboard(text)
             _send_ctrl_v()
             time.sleep(0.15)
         else:
             _type_text(instance.hwnd, text)
-    finally:
-        if activated and previous_foreground and previous_foreground != instance.hwnd:
-            try:
-                _restore_foreground(previous_foreground)
-            except Exception:
-                pass
+    except Exception:
+        # 填充失败也要把窗口还回去，别把微信留在前台。
+        _restore_pending_foreground()
+        raise
 
 
 def _send_button_position(frame, area):
@@ -389,15 +404,19 @@ def _send_button_position(frame, area):
 
 
 def send_filled_reply(instance_id, area):
-    instance = resolve_instance(instance_id)
-    if u32.IsIconic(instance.hwnd):
-        raise RuntimeError("微信窗口已最小化，请恢复窗口后再发送；程序不会自动弹出窗口")
-    time.sleep(0.2)
-    frame, _ = grab(instance.hwnd)
-    if frame is None:
-        raise RuntimeError("发送前画面抓取失败，请手动确认后发送")
-    x, y = _send_button_position(frame, area)
-    _click_client_sync(instance, x, y)
+    try:
+        instance = resolve_instance(instance_id)
+        if u32.IsIconic(instance.hwnd):
+            raise RuntimeError("微信窗口已最小化，请恢复窗口后再发送；程序不会自动弹出窗口")
+        time.sleep(0.2)
+        frame, _ = grab(instance.hwnd)
+        if frame is None:
+            raise RuntimeError("发送前画面抓取失败，请手动确认后发送")
+        x, y = _send_button_position(frame, area)
+        _click_client_sync(instance, x, y)
+    finally:
+        # 多行粘贴临时激活过微信，发送完（或失败后）把前台还给原窗口。
+        _restore_pending_foreground()
 
 
 def _dropfiles_payload(path: Path) -> bytes:

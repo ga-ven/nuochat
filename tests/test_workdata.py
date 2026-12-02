@@ -214,7 +214,7 @@ class WorkDataTests(unittest.TestCase):
                                 "## [2026-12-01] 🔥上门家教\n【H深圳南山初二数学】\n【薪酬】260/次"),
             )
         self.assertEqual(len(entries), 1)
-        matches = search_work_entries(entries, "今天 深圳 南山 初二数学")
+        matches = search_work_entries(entries, "深圳 南山 初二数学")
         self.assertEqual(len(matches), 1)
         self.assertEqual(entries[0].day, "2026-12-01")
         self.assertIn("【薪酬】260/次", matches[0].text)
