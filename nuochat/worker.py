@@ -221,6 +221,7 @@ class CopilotSignals(QObject):
     sent = Signal(str, str)
     connected = Signal(bool)
     unread_queue = Signal(list)
+    broadcast_result = Signal(str, str, int)   # group, status, count
 
 
 class CopilotWorker(QObject):
@@ -275,6 +276,10 @@ class CopilotWorker(QObject):
 
     def request_scan(self):
         self.commands.put(("scan", None))
+
+    def broadcast(self, group: str, orders: list) -> None:
+        """把单子逐条发到指定群（在 worker 线程内执行）。"""
+        self.commands.put(("broadcast", (group, list(orders))))
 
     def refresh_instances(self):
         self.commands.put(("instances", None))
@@ -1637,6 +1642,87 @@ class CopilotWorker(QObject):
                 f"附件已提交发送，但核对失败：{artifact.filename}（{error}）"
             ) from error
 
+    def _open_group_by_name(self, instance_id, group):
+        """在会话列表里按群名找到并点开，返回 (是否成功, 说明)。"""
+        instance, frame, area = self._snapshot(instance_id)
+        if frame is None or area is None:
+            return False, "画面抓取失败"
+        try:
+            rows = self._get_ocr().rows(frame, area.x0)
+        except Exception as error:
+            return False, f"会话列表识别失败：{error}"
+        target = title_key(group)
+        candidates = []
+        for y, text in rows:
+            key = title_key(text)
+            if not key:
+                continue
+            if key == target or key.startswith(target) or target.startswith(key):
+                candidates.append((y, text))
+        if not candidates:
+            return False, f"会话列表里找不到群：{group}"
+        # 优先完全匹配，其次最长公共前缀。
+        candidates.sort(key=lambda item: (
+            0 if title_key(item[1]) == target else 1,
+            -len(title_key(item[1])),
+        ))
+        y, _ = candidates[0]
+        try:
+            automation.click_row(instance_id, int(y))
+            for _ in range(8):
+                time.sleep(0.3)
+                _, check_frame, check_area = self._snapshot(instance_id)
+                if check_frame is None:
+                    continue
+                actual = self._get_ocr().title(check_frame, check_area)
+                if actual and self._valid_title(group, actual):
+                    return True, actual
+            return False, "已点击群但未确认打开成功"
+        except Exception as error:
+            return False, f"打开群失败：{error}"
+
+    def _send_broadcast(self, group, orders):
+        """定时任务发单：打开目标群，逐条原样发送。"""
+        if self._paused_by_lock():
+            self.signals.broadcast_result.emit(group, "锁屏，已跳过", 0)
+            return
+        if not group:
+            self.signals.broadcast_result.emit(group, "未指定群", 0)
+            return
+        instance_id = self.instance_id or next(
+            (item.instance_id for item in self.instances), "")
+        if not instance_id:
+            self.signals.broadcast_result.emit(group, "未绑定微信窗口", 0)
+            return
+        ok, detail = self._open_group_by_name(instance_id, group)
+        if not ok:
+            self.signals.log.emit("定时任务", f"{group}：{detail}")
+            self.signals.broadcast_result.emit(group, detail, 0)
+            return
+        sent = 0
+        for order in orders:
+            if self._paused_by_lock():
+                break
+            text = str(order or "").strip()
+            if not text:
+                continue
+            try:
+                _, frame, area = self._snapshot(instance_id)
+                actual = self._get_ocr().title(frame, area)
+                if not self._valid_title(group, actual):
+                    raise RuntimeError("会话已切换，停止发送")
+                automation.fill_reply(instance_id, area, text)
+                automation.send_filled_reply(instance_id, area)
+                sent += 1
+                time.sleep(0.8)
+            except Exception as error:
+                self.signals.log.emit("定时任务", f"{group}：第 {sent + 1} 条发送失败（{error}）")
+                break
+        status = f"已发送 {sent}/{len(orders)} 条"
+        self.signals.log.emit("定时任务", f"{group}：{status}")
+        self.signals.status.emit(f"定时任务：{group} {status}")
+        self.signals.broadcast_result.emit(group, status, sent)
+
     def _send(self, draft):
         if self._paused_by_lock():
             self.signals.status.emit("Windows 会话已锁屏，回复将在解锁后继续发送")
@@ -1759,6 +1845,9 @@ class CopilotWorker(QObject):
                 self._clear_scan_error()
             except Exception as error:
                 self._report_scan_error(error)
+        elif name == "broadcast":
+            group, orders = payload
+            self._send_broadcast(group, orders)
         elif name == "fill":
             if self._paused_by_lock():
                 self.signals.status.emit("Windows 会话已锁屏，解锁后再填入回复")

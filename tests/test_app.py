@@ -129,6 +129,9 @@ class WorkflowDialogHarness(QMainWindow):
         self.dark_mode = False
         self.workflow_dialog = None
 
+    def _build_task_tab(self):
+        return QWidget()
+
 
 class LimitsTabHarness(QMainWindow):
     _limits_tab = CopilotWindow._limits_tab

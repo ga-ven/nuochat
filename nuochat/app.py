@@ -31,6 +31,9 @@ from .power import (
 )
 from .training import MAX_TRAINING_CHARS, load_training_document
 from .workdata import ensure_work_dir, work_dir
+from .scheduler import (
+    DEFAULT_SOURCE, Scheduler, TaskConfig, new_task_id,
+)
 from .window_border import WindowBorderManager, instance_icon
 from .worker import CopilotWorker
 
@@ -110,6 +113,9 @@ def build_stylesheet(dark_mode=False):
         QCheckBox {{ spacing: 6px; }}
         QFrame#statCard {{ background: {colors['surface_alt']}; border: 1px solid {colors['border']};
                           border-radius: 7px; }}
+        QFrame#taskCard {{ background: {colors['surface_alt']}; border: 1px solid {colors['border']};
+                          border-radius: 7px; }}
+        QPushButton#primaryButton {{ background: {colors['accent']}; color: {colors['accent_text']}; }}
         QLabel#statCaption {{ color: {colors['muted']}; font-size: 12px; }}
         QLabel#statValue {{ color: {colors['title']}; font-size: 22px; font-weight: 700; }}
         QListWidget {{ background: {colors['input']}; border: 1px solid {colors['border']};
@@ -200,6 +206,12 @@ class CopilotWindow(QMainWindow):
         self._session_locked = False
         self._base_config = AppConfig()
         self.window_borders = WindowBorderManager(self)
+        self.scheduler = Scheduler(parent=self)
+        self.scheduler.set_dispatch(self._dispatch_broadcast)
+        self.scheduler.signals.task_started.connect(self._task_started)
+        self.scheduler.signals.task_finished.connect(self._task_finished)
+        self.scheduler.signals.message.connect(
+            lambda text: self._append_log("定时任务", text))
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(700)
@@ -231,6 +243,8 @@ class CopilotWindow(QMainWindow):
             self._append_log("系统", "无法注册 Windows 锁屏通知，锁屏自动暂停不可用")
         self.thread.start()
         self.worker.configure(self._collect_config(), self.api_keys)
+        self.worker.signals.broadcast_result.connect(self._broadcast_result)
+        self.scheduler.start()
 
     def nativeEvent(self, eventType, message):
         if eventType == "windows_generic_MSG":
@@ -1086,6 +1100,230 @@ class CopilotWindow(QMainWindow):
             )
             self.activity_list.addItem(item)
 
+    def _build_task_tab(self):
+        """定时任务卡片墙：参考常见的定时任务面板布局。"""
+        tab = QWidget()
+        tab.setObjectName("schedulerTab")
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        intro = QLabel(
+            "按设定时间抓取家教单并自动发到指定群。单子原文直接发送，不经过模型改写；"
+            "失败或锁屏会跳过，不会误发到别的会话。"
+        )
+        intro.setObjectName("hint")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        toolbar = QHBoxLayout()
+        self.task_filter = QComboBox()
+        self.task_filter.addItems(["全部", "进行中", "已暂停"])
+        self.task_filter.currentIndexChanged.connect(lambda: self._refresh_task_cards())
+        self.task_count = QLabel("共 0 个任务")
+        self.task_count.setObjectName("hint")
+        toolbar.addWidget(self.task_filter)
+        toolbar.addWidget(self.task_count)
+        toolbar.addStretch()
+        add_button = QPushButton("新建任务")
+        add_button.setObjectName("primaryButton")
+        add_button.clicked.connect(self._add_task_dialog)
+        toolbar.addWidget(add_button)
+        layout.addLayout(toolbar)
+
+        self.task_scroll = QScrollArea()
+        self.task_scroll.setWidgetResizable(True)
+        self.task_scroll.setFrameShape(QFrame.NoFrame)
+        self.task_cards_host = QWidget()
+        self.task_cards_layout = QGridLayout(self.task_cards_host)
+        self.task_cards_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.task_cards_layout.setSpacing(10)
+        self.task_scroll.setWidget(self.task_cards_host)
+        layout.addWidget(self.task_scroll, 1)
+
+        self._refresh_task_cards()
+        return tab
+
+    def _refresh_task_cards(self):
+        if not hasattr(self, "task_cards_layout"):
+            return
+        while self.task_cards_layout.count():
+            item = self.task_cards_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+        tasks = self.scheduler.tasks()
+        filter_text = self.task_filter.currentText() if hasattr(self, "task_filter") else "全部"
+        if filter_text == "进行中":
+            tasks = [task for task in tasks if task.enabled]
+        elif filter_text == "已暂停":
+            tasks = [task for task in tasks if not task.enabled]
+        self.task_count.setText(
+            f"共 {len(self.scheduler.tasks())} 个任务 · 当前显示 {len(tasks)} 个"
+        )
+        if not tasks:
+            empty = QLabel("暂无定时任务，点右上角「新建任务」添加。")
+            empty.setObjectName("hint")
+            self.task_cards_layout.addWidget(empty, 0, 0, 1, 4)
+            return
+        columns = max(1, min(4, max(1, self.width() // 260)))
+        for index, task in enumerate(tasks):
+            card = self._build_task_card(task)
+            self.task_cards_layout.addWidget(
+                card, index // columns, index % columns)
+
+    def _build_task_card(self, task):
+        card = QFrame()
+        card.setObjectName("taskCard")
+        card.setFrameShape(QFrame.StyledPanel)
+        inner = QVBoxLayout(card)
+        inner.setContentsMargins(12, 10, 12, 10)
+        inner.setSpacing(6)
+
+        head = QHBoxLayout()
+        name = QLabel(task.name or "未命名任务")
+        name.setWordWrap(True)
+        head.addWidget(name, 1)
+        toggle = QCheckBox()
+        toggle.setChecked(task.enabled)
+        toggle.setToolTip("启用/暂停该任务")
+        toggle.stateChanged.connect(
+            lambda _state, t=task: self._toggle_task(t.id))
+        head.addWidget(toggle)
+        inner.addLayout(head)
+
+        command = QLabel(task.display_command())
+        command.setObjectName("hint")
+        command.setWordWrap(True)
+        inner.addWidget(command)
+
+        status = QLabel(
+            f"每天 {task.run_time} · {task.last_status}"
+            + (f" · 上次 {task.last_count} 条" if task.last_count else "")
+        )
+        status.setObjectName("hint")
+        status.setWordWrap(True)
+        inner.addWidget(status)
+
+        actions = QHBoxLayout()
+        run_button = QPushButton("立即运行")
+        run_button.clicked.connect(lambda: self._run_task_now(task.id))
+        edit_button = QPushButton("编辑")
+        edit_button.clicked.connect(lambda: self._edit_task_dialog(task))
+        delete_button = QPushButton("删除")
+        delete_button.clicked.connect(lambda: self._delete_task(task.id))
+        actions.addWidget(run_button)
+        actions.addWidget(edit_button)
+        actions.addWidget(delete_button)
+        actions.addStretch()
+        inner.addLayout(actions)
+        return card
+
+    def _toggle_task(self, task_id):
+        task = next((t for t in self.scheduler.tasks() if t.id == task_id), None)
+        if not task:
+            return
+        from dataclasses import replace
+        self.scheduler.update(replace(task, enabled=not task.enabled))
+        self._refresh_task_cards()
+
+    def _run_task_now(self, task_id):
+        self.scheduler.run(task_id)
+        self._refresh_task_cards()
+
+    def _delete_task(self, task_id):
+        task = next((t for t in self.scheduler.tasks() if t.id == task_id), None)
+        if not task:
+            return
+        answer = QMessageBox.question(
+            self, "删除任务", f"确定删除「{task.name}」？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self.scheduler.remove(task_id)
+        self._refresh_task_cards()
+
+    def _add_task_dialog(self):
+        self._open_task_editor(None)
+
+    def _edit_task_dialog(self, task):
+        self._open_task_editor(task)
+
+    def _open_task_editor(self, task):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("定时任务" if task is None else f"编辑任务 · {task.name}")
+        dialog.resize(560, 420)
+        form = QFormLayout(dialog)
+        name = QLineEdit(task.name if task else "深圳今日单自动发群")
+        source = QLineEdit(task.source_url if task else DEFAULT_SOURCE)
+        city_name = QLineEdit(task.city_name if task else "深圳市")
+        city_id = QSpinBox()
+        city_id.setRange(0, 999999)
+        city_id.setValue(task.city_id if task else 196)
+        today_only = QCheckBox("只发今日新单")
+        today_only.setChecked(task.today_only if task else True)
+        group = QLineEdit(task.target_group if task else "")
+        group.setPlaceholderText("完整的群名，例如：家教自动发单测试群")
+        run_time = QLineEdit(task.run_time if task else "09:00")
+        run_time.setPlaceholderText("每天执行时间，格式 HH:MM")
+        form.addRow("任务名称", name)
+        form.addRow("来源页面", source)
+        form.addRow("城市名称", city_name)
+        form.addRow("城市 ID（深圳市=196）", city_id)
+        form.addRow("", today_only)
+        form.addRow("目标群", group)
+        form.addRow("执行时间", run_time)
+
+        buttons = QHBoxLayout()
+        save = QPushButton("保存")
+        cancel = QPushButton("取消")
+        buttons.addStretch()
+        buttons.addWidget(cancel)
+        buttons.addWidget(save)
+        form.addRow(buttons)
+        cancel.clicked.connect(dialog.reject)
+
+        def on_save():
+            from dataclasses import replace
+            new = TaskConfig(
+                id=task.id if task else new_task_id(),
+                name=name.text().strip() or "未命名任务",
+                enabled=task.enabled if task else True,
+                source_url=source.text().strip() or DEFAULT_SOURCE,
+                city_id=int(city_id.value()),
+                city_name=city_name.text().strip(),
+                today_only=today_only.isChecked(),
+                target_group=group.text().strip(),
+                run_time=run_time.text().strip() or "09:00",
+                last_run=task.last_run if task else "",
+                last_status=task.last_status if task else "未运行",
+                last_count=task.last_count if task else 0,
+            )
+            if task:
+                self.scheduler.update(new)
+            else:
+                self.scheduler.add(new)
+            dialog.accept()
+            self._refresh_task_cards()
+
+        save.clicked.connect(on_save)
+        dialog.exec()
+
+    def _dispatch_broadcast(self, group, orders):
+        self.worker.broadcast(group, orders)
+
+    def _task_started(self, task_id):
+        self._append_log("定时任务", f"{task_id}：开始执行")
+        self._refresh_task_cards()
+
+    def _task_finished(self, task_id, status, count):
+        self._append_log("定时任务", f"{task_id}：{status}（{count} 条）")
+        self._refresh_task_cards()
+
+    def _broadcast_result(self, group, status, count):
+        self._append_log("定时任务", f"{group}：{status}")
+
     def _open_workflow(self, item=None):
         selected = ""
         if isinstance(item, QListWidgetItem):
@@ -1151,6 +1389,8 @@ class CopilotWindow(QMainWindow):
             self.workflow_unread_list.setSpacing(2)
             queue_layout.addWidget(self.workflow_unread_list, 1)
             tabs.addTab(queue_tab, "未读队列")
+            task_tab = self._build_task_tab()
+            tabs.addTab(task_tab, "定时任务")
             layout.addWidget(tabs, 1)
             footer = QHBoxLayout()
             refresh_button = QPushButton("刷新记录")
@@ -2078,6 +2318,7 @@ class CopilotWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.save_timer.stop()
+        self.scheduler.stop()
         self._save(silent=True)
         self.window_borders.close()
         if self._session_notifications_registered:
