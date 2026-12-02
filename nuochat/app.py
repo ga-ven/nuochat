@@ -1267,6 +1267,10 @@ class CopilotWindow(QMainWindow):
         group.setPlaceholderText("完整的群名，例如：家教自动发单测试群")
         run_time = QLineEdit(task.run_time if task else "09:00")
         run_time.setPlaceholderText("每天执行时间，格式 HH:MM")
+        max_orders = QSpinBox()
+        max_orders.setRange(1, 50)
+        max_orders.setValue(task.max_orders if task else 10)
+        max_orders.setToolTip("单次最多发几条，避免短时间刷屏；剩余留给下次")
         form.addRow("任务名称", name)
         form.addRow("来源页面", source)
         form.addRow("城市名称", city_name)
@@ -1274,6 +1278,7 @@ class CopilotWindow(QMainWindow):
         form.addRow("", today_only)
         form.addRow("目标群", group)
         form.addRow("执行时间", run_time)
+        form.addRow("单次最多发几条", max_orders)
 
         buttons = QHBoxLayout()
         save = QPushButton("保存")
@@ -1296,6 +1301,7 @@ class CopilotWindow(QMainWindow):
                 today_only=today_only.isChecked(),
                 target_group=group.text().strip(),
                 run_time=run_time.text().strip() or "09:00",
+                max_orders=int(max_orders.value()),
                 last_run=task.last_run if task else "",
                 last_status=task.last_status if task else "未运行",
                 last_count=task.last_count if task else 0,

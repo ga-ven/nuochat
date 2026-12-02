@@ -1699,8 +1699,13 @@ class CopilotWorker(QObject):
             self.signals.log.emit("定时任务", f"{group}：{detail}")
             self.signals.broadcast_result.emit(group, detail, 0)
             return
+        # 打开群后先随机停顿，不要一到就发；间隔也随机化，避免机器式固定节奏。
+        from .scheduler import BROADCAST_GAP, BROADCAST_OPEN_PAUSE
+        time.sleep(random.uniform(*BROADCAST_OPEN_PAUSE))
         sent = 0
-        for order in orders:
+        for index, order in enumerate(orders):
+            if index:
+                time.sleep(random.uniform(*BROADCAST_GAP))
             if self._paused_by_lock():
                 break
             text = str(order or "").strip()
@@ -1714,7 +1719,6 @@ class CopilotWorker(QObject):
                 automation.fill_reply(instance_id, area, text)
                 automation.send_filled_reply(instance_id, area)
                 sent += 1
-                time.sleep(0.8)
             except Exception as error:
                 self.signals.log.emit("定时任务", f"{group}：第 {sent + 1} 条发送失败（{error}）")
                 break

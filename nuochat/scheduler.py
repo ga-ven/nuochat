@@ -29,6 +29,11 @@ PAGE_LIMIT = 100
 MAX_PAGES = 3
 FETCH_TIMEOUT = 20
 
+# 发单节奏：降低自动化特征，避免固定间隔刷屏触发风控。
+BROADCAST_MAX_ORDERS = 10          # 单次最多发几条，超出的下次任务再发
+BROADCAST_OPEN_PAUSE = (1.5, 4.0)  # 打开群后到第一条之间的随机停顿（秒）
+BROADCAST_GAP = (4.0, 10.0)        # 相邻两条之间的随机间隔（秒）
+
 
 @dataclass(frozen=True)
 class TaskConfig:
@@ -43,6 +48,7 @@ class TaskConfig:
     today_only: bool = True
     target_group: str = ""
     run_time: str = "09:00"     # 每天 HH:MM
+    max_orders: int = BROADCAST_MAX_ORDERS  # 单次最多发几条
     last_run: str = ""
     last_status: str = "未运行"
     last_count: int = 0
@@ -284,8 +290,13 @@ class Scheduler(QObject):
             elif not self._dispatch:
                 status = "未连接发单通道"
             else:
-                self._dispatch(task.target_group, orders)
+                # 单次限量，剩下的留给下一轮；降低短时间刷屏的风控特征。
+                limit = max(1, int(task.max_orders or BROADCAST_MAX_ORDERS))
+                batch = orders[:limit]
+                self._dispatch(task.target_group, batch)
                 status = "已发送"
+                if len(orders) > limit:
+                    status += f"（本次 {limit} 条，剩余 {len(orders) - limit} 条）"
             updated = replace(
                 task,
                 last_run=datetime.now().isoformat(timespec="seconds"),

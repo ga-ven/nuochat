@@ -95,6 +95,38 @@ class SchedulerTests(unittest.TestCase):
     def test_new_task_id_unique(self):
         self.assertNotEqual(new_task_id(), new_task_id())
 
+    def test_default_max_orders_limits_batch(self):
+        from nuochat.scheduler import BROADCAST_MAX_ORDERS
+        task = TaskConfig(id="x", name="t")
+        self.assertEqual(task.max_orders, BROADCAST_MAX_ORDERS)
+        self.assertGreaterEqual(BROADCAST_MAX_ORDERS, 1)
+
+    def test_run_dispatches_only_up_to_max_orders(self):
+        from nuochat.scheduler import Scheduler
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            scheduler = Scheduler(TaskStore(Path(tmp) / "tasks.json"))
+            task = TaskConfig(id="t1", name="限制测试", max_orders=2,
+                              city_name="深圳市")
+            scheduler.add(task)
+            fetcher = Mock(return_value={"data": [], "total": 0})
+            scheduler.set_fetcher(fetcher)
+            dispatch = Mock()
+            scheduler.set_dispatch(dispatch)
+            # 直接验证截断逻辑：注入 5 条，最多只分发 2 条。
+            from nuochat import scheduler as mod
+            original = mod.fetch_orders
+            mod.fetch_orders = lambda **kwargs: ["单1", "单2", "单3", "单4", "单5"]
+            try:
+                status, count = scheduler.run("t1")
+            finally:
+                mod.fetch_orders = original
+            dispatch.assert_called_once_with("", ["单1", "单2"])
+            self.assertIn("剩余 3 条", status)
+            self.assertEqual(count, 5)
+
 
 if __name__ == "__main__":
     unittest.main()
