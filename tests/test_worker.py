@@ -30,7 +30,9 @@ LONG_THIRD = "第三点，费用是课后结算，有疑问随时沟通。"
 class WorkerTests(unittest.TestCase):
     def make_worker(self, auto_send=False):
         worker = CopilotWorker()
-        worker.config = AppConfig(auto_send=auto_send, random_reply_delay=False)
+        # 测试统一走本地资料源，避免真实联网影响断言。
+        worker.config = AppConfig(auto_send=auto_send, random_reply_delay=False,
+                                  order_source="local")
         worker.api_key = "test-only"
         worker.llm = Mock()
         worker.llm.generate_with_usage.return_value = LLMResult(
@@ -1808,7 +1810,7 @@ class DeliveryWorkerTests(unittest.TestCase):
 
     def make_worker(self, auto_send=False, **settings):
         worker = CopilotWorker()
-        options = {"random_reply_delay": False}
+        options = {"random_reply_delay": False, "order_source": "local"}
         options.update(settings)
         worker.config = AppConfig(auto_send=auto_send, **options)
         worker.api_key = "test-only"
@@ -2161,7 +2163,7 @@ class ContentWorkerTests(unittest.TestCase):
         options = {
             "understand_content": True, "fetch_links": False,
             "understand_articles": False, "understand_files": False,
-            "random_reply_delay": False,
+            "random_reply_delay": False, "order_source": "local",
         }
         options.update(settings)
         worker.config = AppConfig(**options)
@@ -2471,7 +2473,7 @@ class FailoverTraceTests(unittest.TestCase):
             base_url="https://primary.invalid/v1", model="primary-model",
             backup_base_url="https://backup.invalid/v1", backup_model="backup-model",
             fallback_base_url="https://fallback.invalid/v1", fallback_model="fallback-model",
-            random_reply_delay=False,
+            random_reply_delay=False, order_source="local",
         )
         worker.api_keys = {
             "primary": "key-primary",

@@ -184,6 +184,8 @@ class AppConfig:
     reply_length: str = "标准"
     training_document_name: str = ""
     training_document_text: str = ""
+    # 客服单子来源：local=仅工作资料区 / api=仅接口 / api_fallback=接口优先本地兜底
+    order_source: str = "api_fallback"
     temperature: float = 0.4
     context_messages: int = 16
     monitoring: bool = True
@@ -243,7 +245,7 @@ class AppConfig:
         for name in ("base_url", "model", "backup_base_url", "backup_model",
                      "fallback_base_url", "fallback_model", "system_prompt",
                      "assistant_name", "reply_length", "training_document_name", "training_document_text",
-                     "proxy_url", "received_files_dir"):
+                     "order_source", "proxy_url", "received_files_dir"):
             if name in data and not isinstance(data[name], str):
                 raise ValueError(f"{name} 必须是文本")
         values = {}
@@ -265,6 +267,8 @@ class AppConfig:
                           if config.reply_length in {"精简", "标准", "详细"} else "标准"),
             training_document_name=config.training_document_name.strip()[:255],
             training_document_text=config.training_document_text.strip(),
+            order_source=(config.order_source if config.order_source
+                          in {"local", "api", "api_fallback"} else "api_fallback"),
             proxy_url=config.proxy_url.strip(),
             received_files_dir=config.received_files_dir.strip(),
             content_timeout=min(60.0, max(5.0, float(config.content_timeout))),

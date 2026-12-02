@@ -32,8 +32,9 @@ from .ocr import WeChatOCR
 from .power import set_sleep_inhibition
 from .safety import ReplyGuard
 from .stats import ActivityRecord, MediaPreview
+from .ordersource import OrderSource, parse_query, to_matches
 from .workdata import (
-    format_order_message, format_work_hints, load_work_entries,
+    WorkEntry, format_order_message, format_work_hints, load_work_entries,
     search_work_entries, strip_model_copied_orders,
 )
 
@@ -241,6 +242,8 @@ class CopilotWorker(QObject):
         self._list_digest = None
         self.memory = ConversationStore()
         self.guard = ReplyGuard()
+        self.order_source = OrderSource()
+        self._last_match_source = "local"
         self.llm = LLMClient()
         self.content = ContentResolver(self.config)
         self.delivery_root = default_generated_files_dir()
@@ -1409,6 +1412,33 @@ class CopilotWorker(QObject):
         else:
             self.signals.status.emit(f"监听中：{title}")
 
+    def _find_work_matches(self, query):
+        """按配置的单子来源检索；返回 WorkMatch 列表，并记录本次来源。"""
+        import logging
+        self._last_match_source = "local"
+        source = getattr(self.config, "order_source", "api_fallback")
+        local = lambda: search_work_entries(
+            load_work_entries(extra_document=(
+                self.config.training_document_name,
+                self.config.training_document_text,
+            )),
+            query,
+        )
+        if source == "local":
+            return local()
+        # 接口模式：按提问实时抓 + 筛，失败直接回退（api 模式则返回空）。
+        try:
+            parsed = parse_query(query)
+            entries = self.order_source.fetch(parsed)
+            if entries:
+                self._last_match_source = "api"
+                return to_matches(entries)
+        except Exception as error:
+            logging.getLogger(__name__).warning("单子接口检索失败：%s", error)
+        if source == "api":
+            return []
+        return local()
+
     def _generate_reply(
         self, instance_id, title, source_text, lines, images=None, references=None,
         at_target=None,
@@ -1436,15 +1466,10 @@ class CopilotWorker(QObject):
         content_summary = _format_content_references(references)
         if content_summary:
             recognized_text += "\n\n【外部内容】\n" + content_summary
-        # 工作资料按本轮提问检索：目录文件 + 设置里固定导入的文档都算资料源。
-        # EXE 换目录后目录可能为空，固定导入那份仍要能被检索到。
-        work_matches = search_work_entries(
-            load_work_entries(extra_document=(
-                self.config.training_document_name,
-                self.config.training_document_text,
-            )),
-            source_text or guard_text,
-        )
+        # 单子来源：接口优先（按提问实时筛选）、本地工作资料区兜底。
+        work_matches = self._find_work_matches(source_text or guard_text)
+        if work_matches:
+            source_label = "单子接口" if self._last_match_source == "api" else "工作资料区"
         work_originals = tuple(match.text for match in work_matches)
         # 所有命中单子合并成一条，字段逐行保留原格式，像手工转发的那样。
         work_message = format_order_message(work_matches) if work_matches else ""
@@ -1452,8 +1477,8 @@ class CopilotWorker(QObject):
         work_context = format_work_hints(work_matches)
         if work_matches:
             names = "、".join(match.title for match in work_matches)
-            self.signals.log.emit("工作资料区", f"{title}：命中 {len(work_matches)} 条 · {names}")
-            recognized_text += "\n\n【工作资料区检索】\n" + "\n\n".join(work_originals)
+            self.signals.log.emit(source_label, f"{title}：命中 {len(work_matches)} 条 · {names}")
+            recognized_text += f"\n\n【{source_label}检索】\n" + "\n\n".join(work_originals)
         model_input = format_model_input(build_model_messages(
             title, lines, self.config, images=images, references=references,
             work_context=work_context,

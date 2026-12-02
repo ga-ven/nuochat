@@ -596,6 +596,18 @@ class CopilotWindow(QMainWindow):
         template_row.addWidget(self.import_template_button)
         template_row.addWidget(self.export_template_button)
         layout.addLayout(template_row)
+        source_row = QHBoxLayout()
+        source_row.setSpacing(8)
+        self.order_source_combo = QComboBox()
+        self.order_source_combo.addItem("接口优先 + 本地兜底（推荐）", "api_fallback")
+        self.order_source_combo.addItem("仅单子接口", "api")
+        self.order_source_combo.addItem("仅本地工作资料区", "local")
+        self.order_source_combo.setToolTip(
+            "客户问单子时从哪里找单：接口按提问实时筛选（5 分钟缓存），本地为工作资料区文档"
+        )
+        source_row.addWidget(QLabel("单子来源"))
+        source_row.addWidget(self.order_source_combo, 1)
+        layout.addLayout(source_row)
         self.training_status = QLabel()
         self.training_status.setObjectName("hint")
         self.training_status.setWordWrap(True)
@@ -1729,6 +1741,8 @@ class CopilotWindow(QMainWindow):
         self.reply_length.setCurrentText(
             config.reply_length if config.reply_length in {"精简", "标准", "详细"}
             else "标准")
+        index = self.order_source_combo.findData(config.order_source)
+        self.order_source_combo.setCurrentIndex(index if index >= 0 else 0)
         self.training_document_name = config.training_document_name
         self.training_document_text = config.training_document_text
         self._update_training_status()
@@ -1804,6 +1818,7 @@ class CopilotWindow(QMainWindow):
         for field in (self.api_key_input, self.backup_key_input, self.fallback_key_input):
             field.editingFinished.connect(self._save_silently)
         self.system_prompt.textChanged.connect(schedule)
+        self.order_source_combo.currentIndexChanged.connect(schedule)
         for spin in (
             self.context_messages, self.scan_interval, self.cooldown, self.random_delay_min,
             self.random_delay_max, self.hourly_limit, self.timeout, self.temperature,
@@ -1863,6 +1878,7 @@ class CopilotWindow(QMainWindow):
             reply_length=self.reply_length.currentText(),
             training_document_name=self.training_document_name,
             training_document_text=self.training_document_text,
+            order_source=self.order_source_combo.currentData() or "api_fallback",
             temperature=self.temperature.value(),
             monitoring=self.monitoring.isChecked(),
             dark_mode=self.dark_mode,
