@@ -134,8 +134,19 @@ def fetch_orders(*, city_id: int = 196, city_name: str = "深圳市",
     result: list[str] = []
     seen: set[str] = set()
     for page in range(1, MAX_PAGES + 1):
+        # 必须带 sort=time：接口默认按 is_top 置顶排序，最新单会被压到后面，
+        # 只看第一页会误判「今日无单」（网页本身也是 sort=time）。
         query = urllib.parse.urlencode({
+            "province_id": "",
             "city_id": city_id,
+            "district_id": "",
+            "subject_id": "",
+            "grade": "",
+            "keyword": "",
+            "sort": "time",
+            "teacher_type": "",
+            "start_date": "",
+            "end_date": "",
             "page": page,
             "limit": PAGE_LIMIT,
         })

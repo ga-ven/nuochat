@@ -56,6 +56,20 @@ class SchedulerTests(unittest.TestCase):
                               today=today, fetcher=lambda url: rows)
         self.assertEqual(orders, ["今日", "昨日"])
 
+    def test_request_uses_time_sort(self):
+        """接口默认按置顶排序，必须显式 sort=time 才能拿到今日新单。"""
+        seen = []
+
+        def fake_fetch(url):
+            seen.append(url)
+            return {"data": [], "total": 0}
+
+        fetch_orders(city_id=196, city_name="深圳市", today_only=True,
+                     fetcher=fake_fetch)
+        self.assertTrue(seen)
+        self.assertIn("sort=time", seen[0])
+        self.assertIn("city_id=196", seen[0])
+
     def test_dedup_same_content(self):
         today = date(2026, 12, 2)
         rows = {"data": [
