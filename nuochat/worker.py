@@ -245,6 +245,9 @@ class CopilotWorker(QObject):
         self.order_source = OrderSource()
         self._last_match_source = "local"
         self._last_broadcast_at = 0.0   # 上次群发结束时间，用于群间间隔
+        # (会话, 客户正文hash) -> 已回复时间；堵住 OCR 昵称抖动导致的重复回复。
+        self._recent_reply_keys: dict[tuple[str, str], float] = {}
+        self.reply_dedupe_seconds = 60.0
         self.llm = LLMClient()
         self.content = ContentResolver(self.config)
         self.delivery_root = default_generated_files_dir()
@@ -1450,6 +1453,21 @@ class CopilotWorker(QObject):
         at_target=None,
     ):
         guard_text = _strip_history_labels(source_text) or source_text
+        # 同一会话、同一客户正文在短时间内只回一次：
+        # OCR 昵称抖动（lily/liyO）会让消息去重键变化，导致同一条消息被回两次。
+        trigger = next(
+            (line.text for line in reversed(lines or []) if line.kind == "in"), "")
+        self._pending_dedupe_key = None
+        if trigger:
+            import hashlib as _hashlib
+            dedupe_key = (
+                title, _hashlib.sha1("".join(trigger.split()).encode("utf-8")).hexdigest())
+            last_at = self._recent_reply_keys.get(dedupe_key, 0)
+            if time.monotonic() - last_at < self.reply_dedupe_seconds:
+                self.signals.log.emit(
+                    "安全", f"{title}：相同消息刚回复过，跳过重复回复")
+                return
+            self._pending_dedupe_key = dedupe_key
         decision = self.guard.check(
             title, guard_text, reply_groups=self.config.reply_groups,
             skip_system=self.config.skip_system, test_mode=self.config.test_mode,
@@ -1551,6 +1569,12 @@ class CopilotWorker(QObject):
             literal_texts=(work_message,) if work_message else (),
         )
         self.drafts[request_id] = draft
+        if self._pending_dedupe_key:
+            self._recent_reply_keys[self._pending_dedupe_key] = time.monotonic()
+            if len(self._recent_reply_keys) > 500:
+                cutoff = time.monotonic() - self.reply_dedupe_seconds
+                self._recent_reply_keys = {
+                    k: v for k, v in self._recent_reply_keys.items() if v > cutoff}
         auto_send = self._auto_send_allowed(draft)
         activity = ActivityRecord(
             request_id=request_id,

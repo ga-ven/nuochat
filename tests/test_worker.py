@@ -87,6 +87,23 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("输出硬规则", kwargs["work_context"])
         self.assertNotIn("【薪酬】", kwargs["work_context"])
 
+    def test_same_question_with_ocr_name_jitter_not_replied_twice(self):
+        """同一条消息 OCR 昵称抖动（lily/liyO）不能触发两次回复。"""
+        worker = self.make_worker()
+        drafts = []
+        worker.signals.draft.connect(drafts.append)
+        q = "信息费怎么收"
+        worker._generate_reply(
+            "wechat:1:2", "测试群", f"【群成员：lily】{q}",
+            [MessageLine("in", q, 10, sender="lily")])
+        # 30 秒后同一条消息，昵称被识别成 liyO —— 不应再回复。
+        worker._recent_reply_keys = {
+            k: v - 30 for k, v in worker._recent_reply_keys.items()}
+        worker._generate_reply(
+            "wechat:1:2", "测试群", f"【群成员：liyO】{q}",
+            [MessageLine("in", q, 10, sender="liyO")])
+        self.assertEqual(len(drafts), 1)
+
     def test_generation_records_activity_and_token_usage(self):
         worker = self.make_worker()
         activities = []
