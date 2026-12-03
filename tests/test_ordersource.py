@@ -71,6 +71,23 @@ class OrderSourceTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertIn("小三英语", entries[0].text)
 
+    def test_beijing_city_is_recognized_and_shenzhen_orders_rejected(self):
+        """问北京的单不能返回深圳单；city_id 用接口确认过的 1。"""
+        from nuochat.ordersource import parse_query as pq
+        q = pq("可以帮我筛选一下北京的小学一周5次的吗", today=date(2026, 12, 3))
+        self.assertEqual(q.city_id, 1)
+        self.assertEqual(q.city_name, "北京市")
+        rows = [
+            {"id": "1", "content": "BJ 北京海淀小四英语", "create_time": "2026-12-03 10:00:00",
+             "city": {"name": "北京市"}, "teacher_gender": "", "grade": "小学"},
+            {"id": "2", "content": "🔥深圳南山小三英语", "create_time": "2026-12-03 09:00:00",
+             "city": {"name": "深圳市"}, "teacher_gender": "", "grade": "小学"},
+        ]
+        source = OrderSource(fetcher=lambda url: {"data": rows, "total": 2})
+        entries = source.fetch(q, today=date(2026, 12, 3))
+        self.assertEqual(len(entries), 1)
+        self.assertIn("北京", entries[0].text)
+
     def test_mention_only_query_has_no_filter(self):
         q = parse_query("@小糯", today=date(2026, 12, 3))
         self.assertFalse(q.has_filter())

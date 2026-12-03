@@ -19,14 +19,38 @@ from datetime import date, datetime, timedelta
 from .scheduler import API_URL, DEFAULT_SOURCE, FETCH_TIMEOUT, PAGE_LIMIT, MAX_PAGES
 from .workdata import WorkEntry, WorkMatch
 
-# 城市别名 → 接口 city_id。只列常见城市，其它城市用关键词匹配。
+# 城市别名 → 接口 city_id（取自接口返回的 city 对象，不能用猜的）。
+# 按名字长度倒序匹配，避免「北京市朝阳」先命中「北京」这类问题。
 _CITY_IDS = {
+    # 广东
     "深圳": 196, "深圳市": 196, "南山": 196, "福田": 196, "宝安": 196,
-    "龙岗": 196, "龙华": 196, "罗湖": 196, "坪山": 196, "光明": 196,
+    "龙岗": 196, "龙华": 196, "罗湖": 196, "坪山": 196, "光明": 196, "盐田": 196,
     "东莞": 210, "东莞市": 210, "珠海": 207, "珠海市": 207,
     "广州": 158, "广州市": 158, "佛山": 220, "佛山市": 220,
     "惠州": 212, "惠州市": 212, "中山": 211, "中山市": 211,
+    "汕头": 163, "汕头市": 163, "湛江": 218, "湛江市": 218,
+    # 直辖市 / 一线
+    "北京": 1, "北京市": 1, "朝阳": 1, "海淀": 1, "通州": 1,
+    "上海": 2, "上海市": 2, "浦东": 2, "徐汇": 2,
+    "天津": 4, "天津市": 4, "重庆": 5, "重庆市": 5,
+    # 其它常见城市
+    "杭州": 73, "杭州市": 73, "宁波": 75, "宁波市": 75,
+    "南京": 50, "南京市": 50, "苏州": 55, "苏州市": 55, "无锡": 56,
+    "成都": 167, "成都市": 167, "武汉": 87, "武汉市": 87,
+    "长沙": 88, "长沙市": 88, "西安": 151, "西安市": 151,
+    "厦门": 234, "厦门市": 234, "福州": 200, "福州市": 200,
+    "青岛": 91, "青岛市": 91, "济南": 89, "济南市": 89,
+    "郑州": 115, "郑州市": 115, "合肥": 135, "合肥市": 135,
+    "昆明": 171, "昆明市": 171, "大连": 42, "大连市": 42,
+    "沈阳": 40, "沈阳市": 40, "哈尔滨": 30, "哈尔滨市": 30,
+    "长春": 34, "长春市": 34, "石家庄": 106, "石家庄市": 106,
+    "南昌": 169, "南昌市": 169, "南宁": 228, "南宁市": 228,
+    "贵阳": 174, "贵阳市": 174, "太原": 118, "太原市": 118,
+    "兰州": 190, "兰州市": 190, "海口": 233, "海口市": 233,
 }
+
+# 匹配时按别名长度降序，避免短别名抢先命中。
+_CITY_ALIASES = sorted(_CITY_IDS, key=len, reverse=True)
 
 # 学科关键词（接口 subject 字段 / 单子正文都会带）
 _SUBJECTS = ("数学", "英语", "语文", "物理", "化学", "物化", "科学", "政治",
@@ -89,11 +113,13 @@ def parse_query(text: str, today: date | None = None) -> OrderQuery:
     raw = text or ""
     city_id = 0
     city_name = ""
-    for name, cid in _CITY_IDS.items():
+    for name in _CITY_ALIASES:
         if name in raw:
-            city_id = cid
+            city_id = _CITY_IDS[name]
             # 用规范城市名（深圳/东莞等），不要用「南山」这种区名当 city_name
-            city_name = "深圳市" if cid == 196 else name.rstrip("市")
+            city_name = {
+                196: "深圳市", 1: "北京市", 2: "上海市", 4: "天津市", 5: "重庆市",
+            }.get(city_id, name.rstrip("市"))
             break
 
     districts = tuple(word for word in _DISTRICTS if word in raw)
@@ -202,11 +228,20 @@ class OrderSource:
                     continue
                 seen.add(content)
                 title = _first_line(content)
+                city_obj = row.get("city")
+                city_name = ""
+                if isinstance(city_obj, dict):
+                    city_name = str(city_obj.get("name") or "").strip()
+                elif city_obj:
+                    city_name = str(city_obj).strip()
                 entries.append(WorkEntry(
                     name=f"接口单_{row.get('id', '')}",
                     title=title,
                     text=content,
                     day=row_day,
+                    city=city_name,
+                    teacher_gender=str(row.get("teacher_gender") or "").strip(),
+                    grade=str(row.get("grade") or "").strip(),
                 ))
             if stop:
                 break
@@ -221,7 +256,12 @@ class OrderSource:
     @staticmethod
     def _filter(entries: list[WorkEntry], query: OrderQuery) -> list[WorkEntry]:
         result = []
+        wanted_city = query.city_name.rstrip("市") if query.city_name else ""
         for entry in entries:
+            # 城市：接口单有结构化 city 字段时优先用它校验，
+            # 避免 city_id 映射不准时抓错城市（如把北京单当深圳）。
+            if wanted_city and entry.city and wanted_city not in entry.city:
+                continue
             if query.day_start is not None:
                 # 近 N 天：区间内都要，且必须有日期标记（无日期的不猜）。
                 if not entry.day:
@@ -232,12 +272,17 @@ class OrderSource:
                 continue
             # 老师性别：只认单子「要求」行里明确写了性别的，避免把女生学生单当男老师单。
             if query.teacher_gender:
-                lines = [line for line in entry.text.splitlines() if "要求" in line]
-                req = " ".join(lines)
-                wanted = query.teacher_gender + "老师"
-                other = ("女" if query.teacher_gender == "男" else "男") + "老师"
-                if wanted not in req or other in req or "男女不限" in req:
-                    continue
+                # 接口单优先用结构化 teacher_gender 字段（值如「男」「女」「不限」）
+                if entry.teacher_gender:
+                    if query.teacher_gender not in entry.teacher_gender:
+                        continue
+                else:
+                    lines = [line for line in entry.text.splitlines() if "要求" in line]
+                    req = " ".join(lines)
+                    wanted = query.teacher_gender + "老师"
+                    other = ("女" if query.teacher_gender == "男" else "男") + "老师"
+                    if wanted not in req or other in req or "男女不限" in req:
+                        continue
             # 区县必须匹配：问「宝安区」不能把福田/南山的单子发出来。
             if query.districts and not any(d in entry.text for d in query.districts):
                 continue

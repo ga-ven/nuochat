@@ -82,6 +82,10 @@ class WorkEntry:
     title: str
     text: str
     day: str = ""
+    # 接口单子的结构化字段（本地资料留空，检索时回退到正文匹配）
+    city: str = ""
+    teacher_gender: str = ""
+    grade: str = ""
 
 
 def _migrate_legacy_dir(base: Path):
