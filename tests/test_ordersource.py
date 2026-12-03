@@ -78,7 +78,7 @@ class OrderSourceTests(unittest.TestCase):
         self.assertEqual(q.city_id, 1)
         self.assertEqual(q.city_name, "北京市")
         rows = [
-            {"id": "1", "content": "BJ 北京海淀小四英语", "create_time": "2026-12-03 10:00:00",
+            {"id": "1", "content": "BJ 北京海淀小四英语\n【时间】一周5次", "create_time": "2026-12-03 10:00:00",
              "city": {"name": "北京市"}, "teacher_gender": "", "grade": "小学"},
             {"id": "2", "content": "🔥深圳南山小三英语", "create_time": "2026-12-03 09:00:00",
              "city": {"name": "深圳市"}, "teacher_gender": "", "grade": "小学"},
@@ -87,6 +87,25 @@ class OrderSourceTests(unittest.TestCase):
         entries = source.fetch(q, today=date(2026, 12, 3))
         self.assertEqual(len(entries), 1)
         self.assertIn("北京", entries[0].text)
+
+    def test_weekly_times_filter_strict(self):
+        """问「一周5次」只返回明确写了 5 次的单，1 次/3 次/没写的都排除。"""
+        rows = [
+            {"id": "1", "content": "【T北京海淀小四英语】\n【时间】一周五次",
+             "create_time": "2026-12-03 10:00:00", "city": {"name": "北京市"}},
+            {"id": "2", "content": "【T北京朝阳小三英语】\n【时间】一周一次 时间协商",
+             "create_time": "2026-12-03 09:00:00", "city": {"name": "北京市"}},
+            {"id": "3", "content": "【T北京西城小五英语】\n【时间】每周2-3次",
+             "create_time": "2026-12-03 09:30:00", "city": {"name": "北京市"}},
+            {"id": "4", "content": "【T北京东城小四英语】\n【薪酬】200/次",
+             "create_time": "2026-12-03 08:30:00", "city": {"name": "北京市"}},
+        ]
+        source = OrderSource(fetcher=lambda url: {"data": rows, "total": 4})
+        q = parse_query("北京小学一周5次的单", today=date(2026, 12, 3))
+        self.assertEqual(q.weekly_times, 5)
+        entries = source.fetch(q, today=date(2026, 12, 3))
+        self.assertEqual(len(entries), 1)
+        self.assertIn("一周五次", entries[0].text)
 
     def test_mention_only_query_has_no_filter(self):
         q = parse_query("@小糯", today=date(2026, 12, 3))

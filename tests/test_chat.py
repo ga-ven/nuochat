@@ -266,7 +266,7 @@ class ChatTests(unittest.TestCase):
         from nuochat.chat import normalize_wechat_emojis
         text = "今天有2份符合的单，原文发您：😊🙏"
         result = normalize_wechat_emojis(text)
-        self.assertEqual(result, "今天有2份符合的单，原文发您：[微笑][抱拳]")
+        self.assertEqual(result, "今天有2份符合的单，原文发您：[愉快][抱拳]")
         self.assertNotIn("😊", result)
         # 已经是微信表情码的不要重复处理
         self.assertEqual(normalize_wechat_emojis("好的 [玫瑰]"), "好的 [玫瑰]")

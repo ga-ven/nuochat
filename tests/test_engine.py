@@ -77,7 +77,7 @@ class EngineTests(unittest.TestCase):
         lively = build_model_messages("客户甲", [], AppConfig(reply_tone="活泼"))[0]["content"]
         sober = build_model_messages("客户甲", [], AppConfig(reply_tone="稳重"))[0]["content"]
         plain = build_model_messages("客户甲", [], AppConfig(reply_tone="不用表情"))[0]["content"]
-        self.assertIn("[微笑]", warm)
+        self.assertIn("[抱拳]", warm)
         self.assertIn("[庆祝]", lively)
         self.assertIn("稳重专业、礼貌克制", sober)
         self.assertIn("费用、退费、纠纷", sober)

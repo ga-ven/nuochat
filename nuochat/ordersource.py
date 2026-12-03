@@ -83,6 +83,35 @@ _RELATIVE_DAYS = (("今天", 0), ("今日", 0), ("昨天", -1), ("昨日", -1),
 _RECENT_DAYS_RE = re.compile(r"(?:这|近|最近|这几| past\s*)?\s*([0-9一二三四五六七八九十]+)\s*天(?:内|以来)?")
 _CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
               "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+# 每周次数：客户「一周5次/每周五次」和单子「一周三次/每周2-3次」
+_WEEKLY_RE = re.compile(
+    r"(?:一周|每周|每个星期|一星期)\s*([0-9一二三四五六七八九十]+)\s*次")
+# 单子正文里「一周三次」「一周2-3次」「2次/周」
+_WEEKLY_IN_ORDER_RE = re.compile(
+    r"(?:一周|每周|每个星期|一星期)\s*([0-9一二三四五六七八九十]+(?:\s*[-~至]\s*[0-9一二三四五六七八九十]+)?)\s*次")
+
+
+def _digit(token: str) -> int:
+    token = token.strip()
+    if token.isdigit():
+        return int(token)
+    if token in _CN_DIGITS:
+        return _CN_DIGITS[token]
+    return 0
+
+
+def _order_weekly_counts(text: str) -> set[int]:
+    """从单子正文提取每周次数集合；「2-3次」视为 2 和 3 都符合。"""
+    result = set()
+    for match in _WEEKLY_IN_ORDER_RE.finditer(text or ""):
+        token = match.group(1)
+        parts = re.split(r"\s*[-~至]\s*", token)
+        for part in parts:
+            count = _digit(part)
+            if 1 <= count <= 7:
+                result.add(count)
+    return result
 _ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
 _MONTH_DAY_RE = re.compile(r"(\d{1,2})月(\d{1,2})[号日]?")
 
@@ -99,12 +128,14 @@ class OrderQuery:
     day: date | None = None
     day_start: date | None = None   # 近 N 天的起始日（含）
     teacher_gender: str = ""        # 男老师 / 女老师
+    weekly_times: int = 0           # 每周次数（一周5次）
     keyword: str = ""
 
     def has_filter(self) -> bool:
         return bool(self.city_id or self.districts or self.subjects
                     or self.grades or self.day or self.day_start
-                    or self.teacher_gender or self.keyword)
+                    or self.teacher_gender or self.weekly_times
+                    or self.keyword)
 
 
 def parse_query(text: str, today: date | None = None) -> OrderQuery:
@@ -132,6 +163,11 @@ def parse_query(text: str, today: date | None = None) -> OrderQuery:
         teacher_gender = "女"
     elif "男老师" in raw or "男教师" in raw:
         teacher_gender = "男"
+
+    weekly_times = 0
+    weekly_match = _WEEKLY_RE.search(raw)
+    if weekly_match:
+        weekly_times = _digit(weekly_match.group(1))
 
     day = None
     day_start = None
@@ -166,7 +202,8 @@ def parse_query(text: str, today: date | None = None) -> OrderQuery:
 
     return OrderQuery(city_id=city_id, city_name=city_name, districts=districts,
                       subjects=subjects, grades=grades, day=day,
-                      day_start=day_start, teacher_gender=teacher_gender)
+                      day_start=day_start, teacher_gender=teacher_gender,
+                      weekly_times=weekly_times)
 
 
 def _request_json(url: str) -> dict:
@@ -283,6 +320,10 @@ class OrderSource:
                     other = ("女" if query.teacher_gender == "男" else "男") + "老师"
                     if wanted not in req or other in req or "男女不限" in req:
                         continue
+            # 每周次数：客户明确说了次数时，单子正文必须写明相同次数才命中；
+            # 没写频次的单子不能猜，一律排除。
+            if query.weekly_times and query.weekly_times not in _order_weekly_counts(entry.text):
+                continue
             # 区县必须匹配：问「宝安区」不能把福田/南山的单子发出来。
             if query.districts and not any(d in entry.text for d in query.districts):
                 continue

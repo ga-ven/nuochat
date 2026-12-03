@@ -673,8 +673,9 @@ class CopilotWindow(QMainWindow):
         self.reply_tone.addItems(["亲切", "活泼", "稳重", "不用表情"])
         self.reply_tone.setToolTip("自动追加到提示词，控制回复结尾的微信表情风格")
         tone_hint = QLabel(
-            "回复语气：亲切（结尾 1 个柔和表情）/ 活泼（1～2 个俏皮表情）/ "
-            "稳重（最多 1 个得体表情，严肃事项不用）/ 不用表情（纯文字）"
+            "回复语气：亲切（结尾 1 个表情，如 [抱拳]/[玫瑰]）/ "
+            "活泼（1～2 个表情）/ 稳重（最多 1 个，严肃事项不用）/ 不用表情（纯文字）。"
+            "不使用 [微笑]。"
         )
         tone_hint.setObjectName("hint")
         tone_hint.setWordWrap(True)
