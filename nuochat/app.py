@@ -419,7 +419,7 @@ class CopilotWindow(QMainWindow):
 
         self.settings_pages = (
             ("模型通道", self._channels_tab()),
-            ("提示词与模板", self._prompt_tab()),
+            ("客服话术", self._prompt_tab()),
             ("频率与连接", self._limits_tab()),
             ("内容理解", self._content_tab()),
             ("安全说明", self._safety_tab()),
@@ -669,6 +669,17 @@ class CopilotWindow(QMainWindow):
         length_hint.setWordWrap(True)
         layout.addWidget(self.reply_length)
         layout.addWidget(length_hint)
+        self.reply_tone = QComboBox()
+        self.reply_tone.addItems(["亲切", "活泼", "稳重", "不用表情"])
+        self.reply_tone.setToolTip("自动追加到提示词，控制回复结尾的微信表情风格")
+        tone_hint = QLabel(
+            "回复语气：亲切（结尾 1 个柔和表情）/ 活泼（1～2 个俏皮表情）/ "
+            "稳重（最多 1 个得体表情，严肃事项不用）/ 不用表情（纯文字）"
+        )
+        tone_hint.setObjectName("hint")
+        tone_hint.setWordWrap(True)
+        layout.addWidget(self.reply_tone)
+        layout.addWidget(tone_hint)
         prompt_box = QGroupBox("客服提示词")
         prompt_layout = QVBoxLayout(prompt_box)
         prompt_layout.setContentsMargins(8, 8, 8, 8)
@@ -1962,6 +1973,9 @@ class CopilotWindow(QMainWindow):
         self.reply_length.setCurrentText(
             config.reply_length if config.reply_length in {"精简", "标准", "详细"}
             else "标准")
+        self.reply_tone.setCurrentText(
+            config.reply_tone if config.reply_tone
+            in {"亲切", "活泼", "稳重", "不用表情"} else "亲切")
         index = self.order_source_combo.findData(config.order_source)
         self.order_source_combo.setCurrentIndex(index if index >= 0 else 0)
         self.training_document_name = config.training_document_name
@@ -2039,6 +2053,7 @@ class CopilotWindow(QMainWindow):
         for field in (self.api_key_input, self.backup_key_input, self.fallback_key_input):
             field.editingFinished.connect(self._save_silently)
         self.system_prompt.textChanged.connect(schedule)
+        self.reply_tone.currentIndexChanged.connect(schedule)
         self.order_source_combo.currentIndexChanged.connect(schedule)
         for spin in (
             self.context_messages, self.scan_interval, self.cooldown, self.random_delay_min,
@@ -2097,6 +2112,7 @@ class CopilotWindow(QMainWindow):
             system_prompt=self.system_prompt.toPlainText().strip() or AppConfig().system_prompt,
             assistant_name=self.assistant_name.text().strip()[:100],
             reply_length=self.reply_length.currentText(),
+            reply_tone=self.reply_tone.currentText(),
             training_document_name=self.training_document_name,
             training_document_text=self.training_document_text,
             order_source=self.order_source_combo.currentData() or "api_fallback",

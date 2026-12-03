@@ -182,6 +182,8 @@ class AppConfig:
     system_prompt: str = DEFAULT_CHAT_PROMPT
     assistant_name: str = "小柚"
     reply_length: str = "标准"
+    # 回复语气：控制结尾微信表情风格；不使用表情时保持纯文字
+    reply_tone: str = "亲切"
     training_document_name: str = ""
     training_document_text: str = ""
     # 客服单子来源：local=仅工作资料区 / api=仅接口 / api_fallback=接口优先本地兜底
@@ -244,7 +246,8 @@ class AppConfig:
                 raise ValueError(f"{name} 必须是 true 或 false")
         for name in ("base_url", "model", "backup_base_url", "backup_model",
                      "fallback_base_url", "fallback_model", "system_prompt",
-                     "assistant_name", "reply_length", "training_document_name", "training_document_text",
+                     "assistant_name", "reply_length", "reply_tone",
+                     "training_document_name", "training_document_text",
                      "order_source", "proxy_url", "received_files_dir"):
             if name in data and not isinstance(data[name], str):
                 raise ValueError(f"{name} 必须是文本")
@@ -265,6 +268,9 @@ class AppConfig:
             assistant_name=config.assistant_name.strip()[:100],
             reply_length=(config.reply_length
                           if config.reply_length in {"精简", "标准", "详细"} else "标准"),
+            reply_tone=(config.reply_tone
+                        if config.reply_tone in {"亲切", "活泼", "稳重", "不用表情"}
+                        else "亲切"),
             training_document_name=config.training_document_name.strip()[:255],
             training_document_text=config.training_document_text.strip(),
             order_source=(config.order_source if config.order_source

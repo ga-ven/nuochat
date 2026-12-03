@@ -71,6 +71,24 @@ class EngineTests(unittest.TestCase):
         self.assertIn("今天", prompt)
         self.assertIn("昨天", prompt)
 
+    def test_reply_tone_controls_emoji_in_prompt(self):
+        from dataclasses import replace
+        warm = build_model_messages("客户甲", [], AppConfig(reply_tone="亲切"))[0]["content"]
+        lively = build_model_messages("客户甲", [], AppConfig(reply_tone="活泼"))[0]["content"]
+        sober = build_model_messages("客户甲", [], AppConfig(reply_tone="稳重"))[0]["content"]
+        plain = build_model_messages("客户甲", [], AppConfig(reply_tone="不用表情"))[0]["content"]
+        self.assertIn("😊", warm)
+        self.assertIn("🎉", lively)
+        self.assertIn("稳重专业、礼貌克制", sober)
+        self.assertIn("费用、退费、纠纷", sober)
+        self.assertIn("不使用任何表情符号", plain)
+        self.assertNotIn("😊", plain)
+
+    def test_reply_tone_default_is_warm(self):
+        prompt = build_model_messages("客户甲", [], AppConfig())[0]["content"]
+        self.assertIn("【回复语气】温和亲切", prompt)
+        self.assertIn("结尾", prompt)
+
     def test_file_delivery_prompt_is_opt_in(self):
         enabled = build_model_messages("客户甲", [], AppConfig())[0]["content"]
         disabled = build_model_messages(

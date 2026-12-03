@@ -88,6 +88,25 @@ _LENGTH_RULES = {
     "详细": "每次回复 4～6 句：先解释原因，再给出具体步骤或建议；可适当分点，不要冗长。",
 }
 
+_TONE_RULES = {
+    "亲切": (
+        "【回复语气】温和亲切。"
+        "在整条回复的末尾加 1 个合适的微信表情（如 😊、🙏、✨），"
+        "只在结尾加、不要每句都加，也不要连续堆多个表情。"
+    ),
+    "活泼": (
+        "【回复语气】轻快活泼、有活力。"
+        "在整条回复的末尾加 1～2 个合适的微信表情（如 😄、🎉、💪），"
+        "只在结尾加、不要插在句子中间，不要堆砌过多表情。"
+    ),
+    "稳重": (
+        "【回复语气】稳重专业、礼貌克制。"
+        "在整条回复的末尾最多加 1 个得体的微信表情（如 🙏、👌）；"
+        "涉及费用、退费、纠纷等严肃事项时不用表情。"
+    ),
+    "不用表情": "【回复语气】保持纯文字，不使用任何表情符号。",
+}
+
 
 def _today_context(today=None):
     """让模型知道「今天/昨天」指哪天，避免把用户的时间提问当成模糊表述。"""
@@ -108,6 +127,9 @@ def build_model_messages(title, lines, config, images=None, references=None,
     length_rule = _LENGTH_RULES.get(
         getattr(config, "reply_length", "标准"), _LENGTH_RULES["标准"])
     prompt += "\n【回复长度】" + length_rule
+    tone_rule = _TONE_RULES.get(
+        getattr(config, "reply_tone", "亲切"), _TONE_RULES["亲切"])
+    prompt += "\n" + tone_rule
     group_chat = is_group_title(title) or any(
         getattr(line, "sender", "") for line in lines
     )
