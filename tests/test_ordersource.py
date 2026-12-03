@@ -10,7 +10,8 @@ class OrderSourceTests(unittest.TestCase):
         self.assertEqual(q.city_id, 196)
         self.assertEqual(q.city_name, "深圳市")
         self.assertIn("数学", q.subjects)
-        self.assertIn("初二", q.grades)
+        self.assertIn("初中", q.grades)   # 初二归一到初中
+        self.assertIn("南山", q.districts)
         self.assertEqual(q.day, date(2026, 12, 2))
 
     def test_parse_query_without_hints(self):
@@ -19,19 +20,37 @@ class OrderSourceTests(unittest.TestCase):
 
     def test_fetch_filters_by_query(self):
         rows = [
-            {"id": "1", "content": "【H深圳初二数学】\n【薪酬】260/次",
+            {"id": "1", "content": "【H深圳宝安区初二数学】\n【薪酬】260/次",
              "create_time": "2026-12-02 10:00:00"},
-            {"id": "2", "content": "【H深圳初三英语】\n【薪酬】280/次",
+            {"id": "2", "content": "【H深圳福田区高一数学】\n【薪酬】280/次",
              "create_time": "2026-12-02 09:00:00"},
-            {"id": "3", "content": "【H深圳初二数学】\n【薪酬】240/次",
+            {"id": "3", "content": "【H深圳宝安区初二数学】\n【薪酬】240/次",
              "create_time": "2026-12-01 10:00:00"},
         ]
         source = OrderSource(fetcher=lambda url: {"data": rows, "total": 3})
-        q = OrderQuery(city_id=196, city_name="深圳市", subjects=("数学",),
-                       grades=("初二",), day=date(2026, 12, 2))
+        q = OrderQuery(city_id=196, city_name="深圳市", districts=("宝安",),
+                       subjects=("数学",), grades=("初中",), day=date(2026, 12, 2))
         entries = source.fetch(q, today=date(2026, 12, 2))
+        # 只有第 1 条：宝安 + 初中 + 数学 + 今天；福田高一和昨天的都被排除。
         self.assertEqual(len(entries), 1)
         self.assertIn("260/次", entries[0].text)
+
+    def test_high_school_not_matched_when_asking_middle_school(self):
+        """问初中生不能把高一/高二的单子发出来。"""
+        rows = [
+            {"id": "1", "content": "【T深圳福田高一数学】\n【薪酬】300/次",
+             "create_time": "2026-12-03 10:00:00"},
+            {"id": "2", "content": "【T深圳南山高二数学】\n【薪酬】200/次",
+             "create_time": "2026-12-03 09:00:00"},
+        ]
+        source = OrderSource(fetcher=lambda url: {"data": rows, "total": 2})
+        q = parse_query("今天有没有宝安区初中生的单", today=date(2026, 12, 3))
+        entries = source.fetch(q, today=date(2026, 12, 3))
+        self.assertEqual(entries, [])
+
+    def test_mention_only_query_has_no_filter(self):
+        q = parse_query("@小糯", today=date(2026, 12, 3))
+        self.assertFalse(q.has_filter())
 
     def test_cache_avoids_second_fetch(self):
         calls = []

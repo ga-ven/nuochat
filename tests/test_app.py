@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -891,6 +891,93 @@ class LimitsTabTests(unittest.TestCase):
         self.window.worker.set_session_locked.assert_called_once_with(True)
         self.assertTrue(self.window._session_locked)
         self.window._update_window_borders.assert_called_once_with()
+
+
+class OverviewHarness(QMainWindow):
+    _build_overview = CopilotWindow._build_overview
+    _refresh_overview = CopilotWindow._refresh_overview
+    _open_workflow = CopilotWindow._open_workflow
+    _format_count = staticmethod(CopilotWindow._format_count)
+    _format_age = staticmethod(CopilotWindow._format_age)
+    _format_record_time = staticmethod(CopilotWindow._format_record_time)
+
+    def __init__(self, store, pending=()):
+        super().__init__()
+        self.activity_store = store
+        self.pending_activity_ids = set(pending)
+        self.dark_mode = False
+        self.workflow_dialog = None
+        self.setCentralWidget(self._build_overview())
+
+
+class OverviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def record(self, request_id, title="客户甲", status="已发送", auto_send=True,
+               timestamp=None, tokens=1200):
+        return ActivityRecord(
+            request_id=request_id,
+            timestamp=timestamp or datetime.now().astimezone().isoformat(timespec="seconds"),
+            title=title,
+            reply="建议回复",
+            source_text="客户问题",
+            status=status,
+            auto_send=auto_send,
+            had_image=False,
+            prompt_tokens=tokens - 200,
+            completion_tokens=200,
+            total_tokens=tokens,
+            model="test-model",
+        )
+
+    def test_cards_show_customers_auto_ratio_and_backlog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ActivityStore(Path(directory) / "stats.json")
+            now = datetime.now().astimezone()
+            store.add(self.record("one", auto_send=True))
+            store.add(self.record("two", auto_send=False))
+            store.add(self.record(
+                "three", title="客户乙", status="待审核",
+                timestamp=(now - timedelta(minutes=25)).isoformat(timespec="seconds")))
+            harness = OverviewHarness(store, ["three"])
+            try:
+                harness._refresh_overview()
+                self.assertEqual(harness.stat_customers.text(), "2")
+                self.assertEqual(harness.stat_customers_sub.text(), "回复 3 条")
+                self.assertEqual(harness.stat_sent.text(), "2")
+                self.assertEqual(harness.stat_auto.text(), "50%")
+                self.assertEqual(harness.stat_auto_sub.text(), "1 / 2 条")
+                self.assertEqual(harness.stat_pending.text(), "1")
+                self.assertIn("25 分钟", harness.stat_pending_sub.text())
+                self.assertFalse(harness.overview_alert.isHidden())
+                self.assertIn("待处理", harness.overview_alert.text())
+            finally:
+                harness.close()
+
+    def test_quiet_overview_hides_alert_and_counts_recent_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ActivityStore(Path(directory) / "stats.json")
+            store.add(self.record("one", tokens=1380))
+            harness = OverviewHarness(store)
+            try:
+                harness._refresh_overview()
+                self.assertTrue(harness.overview_alert.isHidden())
+                self.assertEqual(harness.stat_tokens.text(), "1.4k")
+                self.assertIn("近 7 日发送 1 条", harness.trend_caption.text())
+                self.assertEqual(harness.activity_list.count(), 1)
+            finally:
+                harness.close()
+
+    def test_count_and_age_formatting(self):
+        self.assertEqual(CopilotWindow._format_count(0), "0")
+        self.assertEqual(CopilotWindow._format_count(999), "999")
+        self.assertEqual(CopilotWindow._format_count(1380), "1.4k")
+        self.assertEqual(CopilotWindow._format_count(43210), "43k")
+        self.assertEqual(CopilotWindow._format_age(0.4), "不到 1 分钟")
+        self.assertEqual(CopilotWindow._format_age(25), "25 分钟")
+        self.assertEqual(CopilotWindow._format_age(90), "1.5 小时")
 
 
 if __name__ == "__main__":

@@ -1428,8 +1428,13 @@ class CopilotWorker(QObject):
         if source == "local":
             return local()
         # 接口模式：按提问实时抓 + 筛，失败直接回退（api 模式则返回空）。
+        # 没有明确筛选线索（如只发「@小糯」）时不查接口，避免历史问单被误触发。
         try:
             parsed = parse_query(query)
+            if not parsed.has_filter():
+                if source == "api":
+                    return []
+                return local()
             entries = self.order_source.fetch(parsed)
             if entries:
                 self._last_match_source = "api"
@@ -1468,7 +1473,12 @@ class CopilotWorker(QObject):
         if content_summary:
             recognized_text += "\n\n【外部内容】\n" + content_summary
         # 单子来源：接口优先（按提问实时筛选）、本地工作资料区兜底。
-        work_matches = self._find_work_matches(source_text or guard_text)
+        # 只用本轮真正的新消息做检索，不能拿列表预览里的历史提问，
+        # 否则客户只发「@小糯」也会被历史「问单子」触发、把单子带出来。
+        query_text = next(
+            (line.text for line in reversed(lines) if line.kind == "in"), ""
+        ) or guard_text
+        work_matches = self._find_work_matches(query_text)
         if work_matches:
             source_label = "单子接口" if self._last_match_source == "api" else "工作资料区"
         work_originals = tuple(match.text for match in work_matches)

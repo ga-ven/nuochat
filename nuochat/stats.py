@@ -3,7 +3,7 @@ import os
 import re
 import tempfile
 from dataclasses import asdict, dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from .config import default_config_path
@@ -58,6 +58,11 @@ class ActivitySummary:
     today_total_tokens: int = 0
     total_sent: int = 0
     total_tokens: int = 0
+    today_customers: int = 0
+    pending_total: int = 0
+    failed_total: int = 0
+    uncertain_total: int = 0
+    oldest_pending_minutes: float = 0.0
 
 
 def default_stats_path() -> Path:
@@ -191,15 +196,38 @@ class ActivityStore:
     def recent(self, limit=8):
         return list(reversed(self._records[-limit:]))
 
+    def pending(self):
+        return [record for record in self._records
+                if record.status in PENDING_STATUSES]
+
     def get(self, request_id):
         return next((record for record in reversed(self._records)
                      if record.request_id == request_id), None)
 
-    def summary(self, today=None):
+    def daily(self, days=7, today=None):
+        """按天统计最近 N 天的生成量与发送量，返回从早到晚的 (日期, 生成, 发送)。"""
+        days = max(1, int(days))
         today = today or datetime.now().astimezone().date()
+        buckets = {}
+        for offset in range(days):
+            buckets[today - timedelta(days=days - 1 - offset)] = [0, 0]
+        for record in self._records:
+            bucket = buckets.get(_record_date(record))
+            if bucket is None:
+                continue
+            if record.reply:
+                bucket[0] += 1
+            if record.status == "已发送":
+                bucket[1] += 1
+        return [(day, values[0], values[1]) for day, values in buckets.items()]
+
+    def summary(self, today=None, now=None):
+        now = now or datetime.now().astimezone()
+        today = today or now.date()
         today_records = [record for record in self._records if _record_date(record) == today]
         generated = [record for record in today_records if record.reply]
         sent = [record for record in today_records if record.status == "已发送"]
+        pending = self.pending()
         return ActivitySummary(
             today_generated=len(generated),
             today_sent=len(sent),
@@ -210,4 +238,23 @@ class ActivityStore:
             today_total_tokens=sum(record.total_tokens for record in today_records),
             total_sent=sum(record.status == "已发送" for record in self._records),
             total_tokens=sum(record.total_tokens for record in self._records),
+            today_customers=len({record.title for record in generated}),
+            pending_total=len(pending),
+            failed_total=sum(record.status == "发送失败" for record in self._records),
+            uncertain_total=sum(record.status == "发送状态不确定" for record in self._records),
+            oldest_pending_minutes=_oldest_pending_minutes(pending, now),
         )
+
+
+def _oldest_pending_minutes(records, now):
+    """最久未处理的一条等了多少分钟；时间戳异常时忽略，不阻塞概览。"""
+    oldest = 0.0
+    for record in records:
+        try:
+            stamp = datetime.fromisoformat(record.timestamp)
+        except (TypeError, ValueError):
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.astimezone()
+        oldest = max(oldest, (now - stamp).total_seconds() / 60)
+    return max(0.0, oldest)

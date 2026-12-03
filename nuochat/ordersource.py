@@ -31,9 +31,27 @@ _CITY_IDS = {
 # 学科关键词（接口 subject 字段 / 单子正文都会带）
 _SUBJECTS = ("数学", "英语", "语文", "物理", "化学", "物化", "科学", "政治",
              "历史", "地理", "生物", "全科", "奥数", "编程", "美术", "音乐")
-_GRADE_WORDS = ("小学", "初中", "高中", "幼儿", "一年级", "二年级", "三年级",
-                "四年级", "五年级", "六年级", "初一", "初二", "初三",
+_GRADE_WORDS = ("小学", "初中生", "高中", "高中生", "幼儿", "一年级", "二年级", "三年级",
+                "四年级", "五年级", "六年级", "初一", "初二", "初三", "小学生",
                 "高一", "高二", "高三", "小一", "小二", "小三", "小四", "小五", "小六")
+
+# 深圳区名：客户说「宝安区」时要能筛出宝安的单，不能混进福田/南山。
+_DISTRICTS = ("宝安", "南山", "福田", "罗湖", "龙岗", "龙华", "坪山", "光明",
+              "盐田", "大鹏")
+
+# 学段归一：把「初中生/初一/初二/初三」统一到「初中」，避免把高一/高二误判成初中。
+def _normalize_grades(words):
+    result = set()
+    for word in words:
+        if word in ("初一", "初二", "初三", "初中生"):
+            result.add("初中")
+        elif word in ("高一", "高二", "高三", "高中生"):
+            result.add("高中")
+        elif word in ("小一", "小二", "小三", "小四", "小五", "小六", "小学生"):
+            result.add("小学")
+        else:
+            result.add(word)
+    return tuple(result)
 
 _RELATIVE_DAYS = (("今天", 0), ("今日", 0), ("昨天", -1), ("昨日", -1),
                   ("前天", -2), ("前日", -2))
@@ -47,13 +65,15 @@ CACHE_SECONDS = 300  # 5 分钟，避免每条客户消息都打接口
 class OrderQuery:
     city_id: int = 0
     city_name: str = ""
+    districts: tuple[str, ...] = ()
     subjects: tuple[str, ...] = ()
     grades: tuple[str, ...] = ()
     day: date | None = None
     keyword: str = ""
 
     def has_filter(self) -> bool:
-        return bool(self.city_id or self.subjects or self.grades or self.day or self.keyword)
+        return bool(self.city_id or self.districts or self.subjects
+                    or self.grades or self.day or self.keyword)
 
 
 def parse_query(text: str, today: date | None = None) -> OrderQuery:
@@ -69,8 +89,9 @@ def parse_query(text: str, today: date | None = None) -> OrderQuery:
             city_name = "深圳市" if cid == 196 else name.rstrip("市")
             break
 
+    districts = tuple(word for word in _DISTRICTS if word in raw)
     subjects = tuple(word for word in _SUBJECTS if word in raw)
-    grades = tuple(word for word in _GRADE_WORDS if word in raw)
+    grades = _normalize_grades(word for word in _GRADE_WORDS if word in raw)
 
     day = None
     iso = _ISO_DATE_RE.search(raw)
@@ -95,8 +116,8 @@ def parse_query(text: str, today: date | None = None) -> OrderQuery:
             except ValueError:
                 pass
 
-    return OrderQuery(city_id=city_id, city_name=city_name, subjects=subjects,
-                      grades=grades, day=day)
+    return OrderQuery(city_id=city_id, city_name=city_name, districts=districts,
+                      subjects=subjects, grades=grades, day=day)
 
 
 def _request_json(url: str) -> dict:
@@ -179,10 +200,17 @@ class OrderSource:
         for entry in entries:
             if query.day is not None and entry.day != query.day.isoformat():
                 continue
+            # 区县必须匹配：问「宝安区」不能把福田/南山的单子发出来。
+            if query.districts and not any(d in entry.text for d in query.districts):
+                continue
             if query.subjects and not any(s in entry.text for s in query.subjects):
                 continue
-            if query.grades and not any(g in entry.text for g in query.grades):
-                continue
+            # 学段严格匹配：单子正文也要归一化，避免「初中」误命中高一/高二。
+            if query.grades:
+                entry_words = _normalize_grades(
+                    word for word in _GRADE_WORDS if word in entry.text)
+                if not any(g in entry_words for g in query.grades):
+                    continue
             result.append(entry)
         return result
 

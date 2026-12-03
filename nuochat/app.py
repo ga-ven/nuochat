@@ -3,8 +3,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QSize, QThread, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPalette, QTextCursor
+from PySide6.QtCore import QRectF, QSize, QThread, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QBrush, QColor, QDesktopServices, QIcon, QPainter, QPalette, QTextCursor,
+)
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -118,7 +120,10 @@ def build_stylesheet(dark_mode=False):
                           border-radius: 7px; }}
         QPushButton#primaryButton {{ background: {colors['accent']}; color: {colors['accent_text']}; }}
         QLabel#statCaption {{ color: {colors['muted']}; font-size: 12px; }}
-        QLabel#statValue {{ color: {colors['title']}; font-size: 22px; font-weight: 700; }}
+        QLabel#statValue {{ color: {colors['title']}; font-size: 20px; font-weight: 700; }}
+        QLabel#statSub {{ color: {colors['muted']}; font-size: 11px; }}
+        QLabel#overviewAlert {{ background: {colors['warning_bg']}; color: {colors['warning_text']};
+                               border-radius: 6px; padding: 5px 9px; font-size: 12px; }}
         QListWidget {{ background: {colors['input']}; border: 1px solid {colors['border']};
                       border-radius: 6px; }}
         QListWidget::item {{ padding: 5px 7px; border-bottom: 1px solid {colors['item_border']}; }}
@@ -177,6 +182,60 @@ def apply_theme(app, dark_mode=False):
     app.setStyleSheet(build_stylesheet(bool(dark_mode)))
 
 
+class TrendBars(QWidget):
+    """近 7 日发送量迷你柱状图；最后一根高亮为今天，无坐标轴。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._values = []
+        self._labels = []
+        self._accent = QColor("#57b786")
+        self._muted = QColor("#9aaba0")
+        self.setFixedHeight(28)
+        self.setFixedWidth(200)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_series(self, values, labels=None, accent="#57b786", muted="#9aaba0"):
+        self._values = [max(0, int(value)) for value in values]
+        self._labels = list(labels or [])
+        self._accent = QColor(accent)
+        self._muted = QColor(muted)
+        if len(self._labels) == len(self._values) and self._labels:
+            self.setToolTip("\n".join(
+                f"{label}：{value} 条"
+                for label, value in zip(self._labels, self._values)))
+        else:
+            self.setToolTip("")
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        try:
+            values = self._values
+            if not values:
+                return
+            width = float(self.width())
+            height = float(self.height())
+            gap = 4.0
+            bar_width = max(3.0, (width - gap * (len(values) - 1)) / len(values))
+            peak = max(values) or 1
+            base = height - 1.0
+            painter.setPen(Qt.NoPen)
+            for index, value in enumerate(values):
+                bar_height = max(2.0, (value / peak) * (height - 6))
+                color = QColor(self._accent if value > 0 else self._muted)
+                if index != len(values) - 1:
+                    color.setAlpha(110)
+                painter.setBrush(color)
+                painter.drawRoundedRect(
+                    QRectF(index * (bar_width + gap), base - bar_height, bar_width, bar_height),
+                    2, 2,
+                )
+        finally:
+            painter.end()
+
+
 class CopilotWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -186,7 +245,7 @@ class CopilotWindow(QMainWindow):
         self.setMinimumSize(920, 700)
         available = QApplication.primaryScreen().availableGeometry()
         width = max(self.minimumWidth(), min(1040, available.width() - 80))
-        height = max(self.minimumHeight(), min(780, available.height() - 100))
+        height = max(self.minimumHeight(), min(820, available.height() - 100))
         self.resize(width, height)
         self.move(
             available.x() + (available.width() - width) // 2,
@@ -199,7 +258,7 @@ class CopilotWindow(QMainWindow):
         self.training_document_name = ""
         self.training_document_text = ""
         self.activity_store = ActivityStore()
-        self.pending_activity_ids = set()
+        self.pending_activity_ids = self._restore_pending_ids()
         self.settings_dialog = None
         self.workflow_dialog = None
         self.dark_mode = False
@@ -366,41 +425,7 @@ class CopilotWindow(QMainWindow):
             ("安全说明", self._safety_tab()),
         )
 
-        overview = QGroupBox("工作概览")
-        overview_layout = QVBoxLayout(overview)
-        stats_row = QHBoxLayout()
-        stats_row.setSpacing(10)
-        for key, label in (
-            ("generated", "今日生成"),
-            ("sent", "今日已发送"),
-            ("pending", "待处理"),
-            ("tokens", "今日 Token"),
-        ):
-            card = QFrame()
-            card.setObjectName("statCard")
-            card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(10, 7, 10, 7)
-            card_layout.setSpacing(2)
-            caption = QLabel(label)
-            caption.setObjectName("statCaption")
-            value = QLabel("0")
-            value.setObjectName("statValue")
-            card_layout.addWidget(caption)
-            card_layout.addWidget(value)
-            stats_row.addWidget(card, 1)
-            setattr(self, f"stat_{key}", value)
-        overview_layout.addLayout(stats_row)
-        self.stat_detail = QLabel()
-        self.stat_detail.setObjectName("hint")
-        self.stat_detail.setWordWrap(True)
-        overview_layout.addWidget(self.stat_detail)
-        self.activity_list = QListWidget()
-        self.activity_list.setMinimumHeight(74)
-        self.activity_list.setMaximumHeight(124)
-        self.activity_list.setSpacing(2)
-        self.activity_list.setToolTip("只显示最近 8 条记录；完整链路请在顶部“工作台”查看")
-        self.activity_list.itemDoubleClicked.connect(self._open_workflow)
-        overview_layout.addWidget(self.activity_list)
+        overview = self._build_overview()
 
         review = QGroupBox("待审核回复")
         review_layout = QHBoxLayout(review)
@@ -440,7 +465,7 @@ class CopilotWindow(QMainWindow):
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(800)
-        self.log.setMinimumHeight(90)
+        self.log.setMinimumHeight(64)
         log_layout.addWidget(self.log)
 
         main_splitter = QSplitter(Qt.Vertical)
@@ -451,7 +476,7 @@ class CopilotWindow(QMainWindow):
         main_splitter.setStretchFactor(0, 2)
         main_splitter.setStretchFactor(1, 2)
         main_splitter.setStretchFactor(2, 1)
-        main_splitter.setSizes([190, 220, 90])
+        main_splitter.setSizes([268, 180, 78])
         layout.addWidget(main_splitter, 1)
         self._refresh_overview()
 
@@ -1077,37 +1102,201 @@ class CopilotWindow(QMainWindow):
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
 
+    def _build_overview(self):
+        """工作概览：五个决策指标 + 积压提醒 + 近 7 日趋势 + 最近回复。"""
+        overview = QGroupBox("工作概览")
+        overview_layout = QVBoxLayout(overview)
+        overview_layout.setSpacing(7)
+
+        stats_row = QHBoxLayout()
+        stats_row.setSpacing(8)
+        for key, label, tip in (
+            ("customers", "今日接待", "今天实际回复过的客户数，按会话去重"),
+            ("sent", "今日已发", "今天成功发送的回复条数，含自动与人工"),
+            ("pending", "待处理", "待审核、发送中、发送失败或状态不确定的回复"),
+            ("auto", "自动发送", "已发送回复中由程序自动发出的比例"),
+            ("tokens", "今日 Token", "今天模型请求的输入与输出 Token 合计"),
+        ):
+            card = QFrame()
+            card.setObjectName("statCard")
+            card.setToolTip(tip)
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(10, 5, 10, 5)
+            card_layout.setSpacing(0)
+            caption = QLabel(label)
+            caption.setObjectName("statCaption")
+            value = QLabel("0")
+            value.setObjectName("statValue")
+            sub = QLabel("—")
+            sub.setObjectName("statSub")
+            value_row = QHBoxLayout()
+            value_row.setContentsMargins(0, 0, 0, 0)
+            value_row.setSpacing(5)
+            value_row.addWidget(value, 0, Qt.AlignBottom)
+            value_row.addWidget(sub, 1, Qt.AlignBottom)
+            card_layout.addWidget(caption)
+            card_layout.addLayout(value_row)
+            stats_row.addWidget(card, 1)
+            setattr(self, f"stat_{key}", value)
+            setattr(self, f"stat_{key}_sub", sub)
+        overview_layout.addLayout(stats_row)
+
+        self.overview_alert = QLabel()
+        self.overview_alert.setObjectName("overviewAlert")
+        self.overview_alert.setWordWrap(True)
+        self.overview_alert.setToolTip("点击顶部“工作台”可核对发送状态与完整链路")
+        self.overview_alert.hide()
+        overview_layout.addWidget(self.overview_alert)
+
+        trend_row = QHBoxLayout()
+        trend_row.setSpacing(10)
+        self.trend_bars = TrendBars()
+        self.trend_caption = QLabel("近 7 日暂无发送记录")
+        self.trend_caption.setObjectName("hint")
+        self.trend_caption.setWordWrap(True)
+        trend_row.addWidget(self.trend_bars, 0)
+        trend_row.addWidget(self.trend_caption, 1)
+        overview_layout.addLayout(trend_row)
+
+        self.activity_list = QListWidget()
+        self.activity_list.setMinimumHeight(56)
+        self.activity_list.setMaximumHeight(92)
+        self.activity_list.setSpacing(2)
+        self.activity_list.setToolTip("只显示最近 8 条记录；双击可打开工作台查看完整链路")
+        self.activity_list.itemDoubleClicked.connect(self._open_workflow)
+        overview_layout.addWidget(self.activity_list)
+        return overview
+
+    @staticmethod
+    def _format_count(value):
+        value = int(value or 0)
+        if value >= 1_000_000:
+            return f"{value / 1_000_000:.1f}M"
+        if value >= 10_000:
+            return f"{value / 1000:.0f}k"
+        if value >= 1_000:
+            return f"{value / 1000:.1f}k"
+        return f"{value:,}"
+
+    @staticmethod
+    def _format_age(minutes):
+        minutes = max(0.0, float(minutes or 0))
+        if minutes < 1:
+            return "不到 1 分钟"
+        if minutes < 60:
+            return f"{int(minutes)} 分钟"
+        if minutes < 1440:
+            return f"{minutes / 60:.1f} 小时"
+        return f"{minutes / 1440:.0f} 天"
+
+    @staticmethod
+    def _format_record_time(timestamp, today):
+        try:
+            moment = datetime.fromisoformat(timestamp)
+        except (TypeError, ValueError):
+            return timestamp
+        if moment.date() == today:
+            return moment.strftime("%H:%M")
+        return moment.strftime("%m-%d %H:%M")
+
     def _refresh_overview(self):
         summary = self.activity_store.summary()
-        self.stat_generated.setText(f"{summary.today_generated:,}")
+        pending = len(self.pending_activity_ids)
+        colors = THEME_COLORS[bool(self.dark_mode)]
+        overdue = bool(pending) and summary.oldest_pending_minutes >= 10
+        self.stat_pending.setStyleSheet(
+            f"color: {colors['warning_text']};" if overdue else "")
+
+        self.stat_customers.setText(f"{summary.today_customers:,}")
+        self.stat_customers_sub.setText(
+            f"回复 {summary.today_generated:,} 条" if summary.today_generated else "今日暂无回复")
         self.stat_sent.setText(f"{summary.today_sent:,}")
-        self.stat_pending.setText(f"{len(self.pending_activity_ids):,}")
-        self.stat_tokens.setText(f"{summary.today_total_tokens:,}")
-        self.stat_detail.setText(
-            f"今日自动发送 {summary.today_auto_sent} · 人工确认 {summary.today_manual_sent} · "
-            f"输入 Token {summary.today_prompt_tokens:,} · 输出 Token {summary.today_completion_tokens:,} · "
-            f"累计发送 {summary.total_sent:,} · 累计 Token {summary.total_tokens:,}"
+        self.stat_sent_sub.setText(
+            f"自动 {summary.today_auto_sent} · 人工 {summary.today_manual_sent}"
+            if summary.today_sent else "还没有发送")
+        self.stat_pending.setText(f"{pending:,}")
+        self.stat_pending_sub.setText(
+            f"最久 {self._format_age(summary.oldest_pending_minutes)}" if pending else "无积压")
+        if summary.today_sent:
+            self.stat_auto.setText(f"{summary.today_auto_sent / summary.today_sent:.0%}")
+            self.stat_auto_sub.setText(f"{summary.today_auto_sent} / {summary.today_sent} 条")
+        else:
+            self.stat_auto.setText("—")
+            self.stat_auto_sub.setText("今日无发送")
+        self.stat_tokens.setText(self._format_count(summary.today_total_tokens))
+        if summary.today_total_tokens:
+            self.stat_tokens_sub.setText(
+                f"入 {self._format_count(summary.today_prompt_tokens)}"
+                f" · 出 {self._format_count(summary.today_completion_tokens)}")
+        else:
+            self.stat_tokens_sub.setText(
+                "模型未返回用量" if summary.today_generated else "今日暂无请求")
+
+        alerts = []
+        if overdue:
+            alerts.append(
+                f"{pending} 条回复待处理，最久已等 {self._format_age(summary.oldest_pending_minutes)}")
+        if summary.failed_total:
+            alerts.append(f"{summary.failed_total} 条发送失败")
+        if summary.uncertain_total:
+            alerts.append(f"{summary.uncertain_total} 条发送状态不确定，需在微信核对")
+        if alerts:
+            self.overview_alert.setText(" · ".join(alerts) + "。可在顶部“工作台”查看完整链路。")
+            self.overview_alert.show()
+        else:
+            self.overview_alert.hide()
+
+        series = self.activity_store.daily(7)
+        values = [sent for _, _, sent in series]
+        self.trend_bars.set_series(
+            values,
+            labels=[day.strftime("%m-%d") for day, _, _ in series],
+            accent=colors["accent"], muted=colors["muted"],
         )
+        total = sum(values)
+        today_value = values[-1] if values else 0
+        yesterday = values[-2] if len(values) > 1 else 0
+        if yesterday:
+            delta = f"，较昨日 {(today_value - yesterday) / yesterday:+.0%}"
+        elif today_value:
+            delta = "，昨日无发送"
+        else:
+            delta = ""
+        if total:
+            self.trend_caption.setText(
+                f"近 7 日发送 {total:,} 条 · 今日 {today_value} 条{delta}")
+        else:
+            self.trend_caption.setText("近 7 日暂无发送记录")
+
         self.activity_list.clear()
         records = self.activity_store.recent(8)
         if not records:
             self.activity_list.addItem("暂无回复记录。生成回复后会在这里显示对象、内容和 Token。")
             return
+        warning = QColor(colors["warning_text"])
+        muted = QColor(colors["muted"])
+        today = datetime.now().astimezone().date()
         for record in records:
-            try:
-                stamp = datetime.fromisoformat(record.timestamp).strftime("%m-%d %H:%M")
-            except ValueError:
-                stamp = record.timestamp
+            stamp = self._format_record_time(record.timestamp, today)
             token_text = (
-                f"{record.total_tokens:,} Token" if record.total_tokens else "Token 未返回"
+                f"{self._format_count(record.total_tokens)} Token"
+                if record.total_tokens else "Token 未返回"
             )
             image_text = " · 图片/视频" if record.had_image else ""
             content_text = " · 内容" if record.content_summary else ""
             file_text = f" · 附件 {record.artifact_summary}" if record.artifact_summary else ""
+            channel_text = ""
+            if record.status == "已发送":
+                channel_text = " · 自动" if record.auto_send else " · 人工"
             preview = " ".join(record.reply.split())[:90] or "模型未生成回复"
             item = QListWidgetItem(
-                f"{stamp}  {record.title} · {record.status} · {token_text}{image_text}{content_text}{file_text}\n{preview}"
+                f"{stamp}  {record.title} · {record.status}{channel_text} · {token_text}"
+                f"{image_text}{content_text}{file_text}\n{preview}"
             )
+            if record.status in {"发送失败", "发送状态不确定"}:
+                item.setForeground(QBrush(warning))
+            elif record.status in PENDING_STATUSES:
+                item.setForeground(QBrush(muted))
             item.setData(Qt.UserRole, record.request_id)
             item.setToolTip(
                 f"{record.title}\n{record.reply or '模型未生成回复'}"
@@ -1718,6 +1907,14 @@ class CopilotWindow(QMainWindow):
                 count.setText(
                     f"{len(items)} 个未读会话" if items else "暂无未读"
                 )
+
+    def _restore_pending_ids(self):
+        """重启后恢复上次未处理完的回复，避免概览把积压显示成 0。"""
+        try:
+            records = self.activity_store.pending()
+        except (AttributeError, TypeError):
+            return set()
+        return {record.request_id for record in records}
 
     def _record_activity(self, record):
         if record.status in PENDING_STATUSES:

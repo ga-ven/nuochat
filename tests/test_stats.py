@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from nuochat.stats import PENDING_STATUSES, ActivityRecord, ActivityStore, MediaPreview
@@ -51,6 +51,52 @@ class StatsTests(unittest.TestCase):
             self.assertEqual(summary.total_tokens, 240)
             statuses = {record.request_id: record.status for record in loaded.recent(3)}
             self.assertEqual(statuses["one"], "已丢弃")
+
+    def test_summary_counts_customers_backlog_and_oldest_wait(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ActivityStore(Path(directory) / "stats.json")
+            now = datetime.now().astimezone()
+            store.add(self.record("one", status="已发送", auto_send=True))
+            store.add(replace(self.record("two", status="已发送"),
+                              title="客户乙"))
+            store.add(replace(
+                self.record("three"),
+                title="客户丙",
+                status="发送状态不确定",
+                timestamp=(now - timedelta(minutes=42)).isoformat(timespec="seconds"),
+            ))
+            store.add(replace(self.record("four", status="发送失败"), title="客户丁"))
+
+            summary = store.summary()
+            self.assertEqual(summary.today_customers, 4)
+            self.assertEqual(summary.today_sent, 2)
+            self.assertEqual(summary.pending_total, 2)
+            self.assertEqual(summary.failed_total, 1)
+            self.assertEqual(summary.uncertain_total, 1)
+            self.assertGreaterEqual(summary.oldest_pending_minutes, 41.0)
+            self.assertLess(summary.oldest_pending_minutes, 43.0)
+
+    def test_daily_series_covers_requested_days_in_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ActivityStore(Path(directory) / "stats.json")
+            now = datetime.now().astimezone()
+            store.add(self.record("today", status="已发送"))
+            store.add(replace(
+                self.record("yesterday", status="已发送"),
+                timestamp=(now - timedelta(days=1)).isoformat(timespec="seconds"),
+            ))
+            store.add(replace(
+                self.record("stale", status="已发送"),
+                timestamp=(now - timedelta(days=20)).isoformat(timespec="seconds"),
+            ))
+
+            series = store.daily(7, today=now.date())
+            self.assertEqual(len(series), 7)
+            self.assertEqual(series[-1][0], now.date())
+            self.assertEqual(series[-1][2], 1)
+            self.assertEqual(series[-2][2], 1)
+            self.assertEqual(sum(item[2] for item in series), 2)
+            self.assertEqual([item[0] for item in series], sorted(item[0] for item in series))
 
     def test_store_keeps_only_latest_records(self):
         with tempfile.TemporaryDirectory() as directory:
