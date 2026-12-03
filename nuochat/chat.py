@@ -47,6 +47,31 @@ def message_key(text: str) -> str:
     return hashlib.sha1(re.sub(r"\s+", "", text or "").encode("utf-8")).hexdigest()
 
 
+# 微信 PC 端对 Unicode emoji 支持不稳定（常显示成方块），统一换成微信自带表情码。
+_EMOJI_TO_WECHAT = {
+    "😊": "[微笑]", "🙂": "[微笑]", "😄": "[愉快]", "😃": "[愉快]",
+    "😁": "[憨笑]", "😂": "[憨笑]", "😆": "[憨笑]", "😍": "[花痴]",
+    "🥰": "[爱心]", "😘": "[飞吻]", "😉": "[调皮]", "😜": "[调皮]",
+    "🙏": "[抱拳]", "👍": "[强]", "👌": "[OK]", "✌": "[胜利]",
+    "💪": "[加油]", "🎉": "[庆祝]", "🎊": "[庆祝]", "✨": "[玫瑰]",
+    "❤": "[爱心]", "❤️": "[爱心]", "💕": "[爱心]", "🌹": "[玫瑰]",
+    "🌸": "[玫瑰]", "😅": "[尴尬]", "😭": "[流泪]", "😔": "[难过]",
+    "🤔": "[疑问]", "😴": "[睡]", "😎": "[酷]", "🤝": "[握手]",
+    "☺": "[微笑]", "☺️": "[微笑]",
+}
+
+
+def normalize_wechat_emojis(text: str) -> str:
+    """把模型输出的 Unicode emoji 换成微信自带表情码，避免显示成方块。"""
+    if not text:
+        return text
+    result = text
+    # 长键优先（如 ❤️ 要先于 ❤ 替换）
+    for emoji in sorted(_EMOJI_TO_WECHAT, key=len, reverse=True):
+        result = result.replace(emoji, _EMOJI_TO_WECHAT[emoji])
+    return result
+
+
 def _clean_unread_title(text: str) -> str:
     title = re.sub(r"^\s*\d{1,3}\+?\s+(?=\S)", "", text or "").strip()
     had_time = bool(_TIME_LABEL.search(title))

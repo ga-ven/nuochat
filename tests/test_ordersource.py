@@ -48,6 +48,29 @@ class OrderSourceTests(unittest.TestCase):
         entries = source.fetch(q, today=date(2026, 12, 3))
         self.assertEqual(entries, [])
 
+    def test_recent_days_and_teacher_gender_filter(self):
+        """「这2天小学男老师」不能返回北京单、女老师单或旧单。"""
+        rows = [
+            {"id": "1", "content": "【Z深圳南山小三英语】\n【要求】男老师，有经验",
+             "create_time": "2026-12-03 10:00:00"},
+            {"id": "2", "content": "【BJ北京六年级女生英语】\n【要求】女老师",
+             "create_time": "2026-12-03 09:00:00"},
+            {"id": "3", "content": "【Z深圳宝安小四数学】\n【要求】男女不限",
+             "create_time": "2026-12-03 09:30:00"},
+            {"id": "4", "content": "【Z深圳福田小五数学】\n【要求】男老师",
+             "create_time": "2026-12-01 09:00:00"},
+        ]
+        source = OrderSource(fetcher=lambda url: {"data": rows, "total": 4})
+        q = parse_query("帮我看一下这2天有没有小学男老师的家教单",
+                        today=date(2026, 12, 3))
+        self.assertEqual(q.day_start, date(2026, 12, 2))
+        self.assertEqual(q.day, date(2026, 12, 3))
+        self.assertEqual(q.teacher_gender, "男")
+        self.assertIn("小学", q.grades)
+        entries = source.fetch(q, today=date(2026, 12, 3))
+        self.assertEqual(len(entries), 1)
+        self.assertIn("小三英语", entries[0].text)
+
     def test_mention_only_query_has_no_filter(self):
         q = parse_query("@小糯", today=date(2026, 12, 3))
         self.assertFalse(q.has_filter())

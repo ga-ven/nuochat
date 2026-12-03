@@ -10,7 +10,7 @@
 
 不想折腾 Python 环境的话，直接下载打包好的单文件版本：
 
-**[NuoChat糯聊-v0.4.82-windows-x64.exe](https://github.com/ga-ven/nuochat/releases/latest/download/NuoChat糯聊-v0.4.82-windows-x64.exe)**（Windows 10/11 x64，单文件版本）
+**[NuoChat糯聊-v0.4.83-windows-x64.exe](https://github.com/ga-ven/nuochat/releases/latest/download/NuoChat糯聊-v0.4.83-windows-x64.exe)**（Windows 10/11 x64，单文件版本）
 
 首次运行会把 `config.json`、`stats.json` 和 DPAPI 加密的 `secret.bin` 保存到固定的本机用户目录 `%LOCALAPPDATA%\NuoChat`，后续升级 EXE 会继续加载，不需要重新填写模型通道或 API Key。旧版本保存在程序目录或版本目录中的配置会在首次启动新版时自动迁移；可用环境变量 `NUOCHAT_HOME` 更换整个数据目录，或用 `NUOCHAT_CONFIG` 单独指定配置文件路径。
 
@@ -263,6 +263,11 @@ OCR 和内容解析在本机执行；生成回复时，选中的会话上下文�
 只按**本轮最新一条客户消息**检索：客户只发「@小糯」等问候时不会拿历史提问去查单、不会误带单子出来。
 提问里的区县（宝安/南山/福田…）、学段（初一/初二→初中，高一/高二→高中）、学科、日期都会严格筛选，
 问「宝安区初中生」不会把福田高一、南山高二的单子发出来。
+还支持「这2天 / 近三天」日期范围、「男老师 / 女老师」性别筛选（只看单子的老师要求行）；
+没提城市时默认按深圳检索，不会把北京等外地单发出来。
+
+表情一律用微信自带表情码（如 `[微笑]`、`[抱拳]`），不用 Unicode emoji（😊 在微信里会显示成方块）；
+模型若仍输出 emoji，发送前会自动转换成微信表情码。
 客服检索和定时发单是两个独立用途，改这个配置不影响定时任务。
 
 ## 定时任务（自动发单）

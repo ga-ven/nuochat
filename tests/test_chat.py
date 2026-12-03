@@ -262,6 +262,15 @@ class ChatTests(unittest.TestCase):
         self.assertLess(len(chunks), 3)
         self.assertTrue(any("好嘞" in chunk for chunk in chunks))
 
+    def test_unicode_emojis_become_wechat_codes(self):
+        from nuochat.chat import normalize_wechat_emojis
+        text = "今天有2份符合的单，原文发您：😊🙏"
+        result = normalize_wechat_emojis(text)
+        self.assertEqual(result, "今天有2份符合的单，原文发您：[微笑][抱拳]")
+        self.assertNotIn("😊", result)
+        # 已经是微信表情码的不要重复处理
+        self.assertEqual(normalize_wechat_emojis("好的 [玫瑰]"), "好的 [玫瑰]")
+
     def test_memory_baseline_and_new_messages(self):
         memory = ConversationMemory()
         lines = [MessageLine("in", "历史消息", 10), MessageLine("out", "历史回复", 20)]

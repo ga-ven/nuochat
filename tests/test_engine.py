@@ -77,12 +77,15 @@ class EngineTests(unittest.TestCase):
         lively = build_model_messages("客户甲", [], AppConfig(reply_tone="活泼"))[0]["content"]
         sober = build_model_messages("客户甲", [], AppConfig(reply_tone="稳重"))[0]["content"]
         plain = build_model_messages("客户甲", [], AppConfig(reply_tone="不用表情"))[0]["content"]
-        self.assertIn("😊", warm)
-        self.assertIn("🎉", lively)
+        self.assertIn("[微笑]", warm)
+        self.assertIn("[庆祝]", lively)
         self.assertIn("稳重专业、礼貌克制", sober)
         self.assertIn("费用、退费、纠纷", sober)
         self.assertIn("不使用任何表情符号", plain)
-        self.assertNotIn("😊", plain)
+        self.assertNotIn("[微笑]", plain)
+        # 提示词里不能再拿 Unicode emoji 当示例，微信里会显示成方块。
+        self.assertNotIn("😊", warm)
+        self.assertNotIn("🎉", lively)
 
     def test_reply_tone_default_is_warm(self):
         prompt = build_model_messages("客户甲", [], AppConfig())[0]["content"]

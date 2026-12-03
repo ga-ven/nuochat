@@ -55,6 +55,10 @@ def _normalize_grades(words):
 
 _RELATIVE_DAYS = (("今天", 0), ("今日", 0), ("昨天", -1), ("昨日", -1),
                   ("前天", -2), ("前日", -2))
+# 「这2天 / 近三天 / 最近2天」→ 从 today-(N-1) 到 today
+_RECENT_DAYS_RE = re.compile(r"(?:这|近|最近|这几| past\s*)?\s*([0-9一二三四五六七八九十]+)\s*天(?:内|以来)?")
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
 _MONTH_DAY_RE = re.compile(r"(\d{1,2})月(\d{1,2})[号日]?")
 
@@ -69,11 +73,14 @@ class OrderQuery:
     subjects: tuple[str, ...] = ()
     grades: tuple[str, ...] = ()
     day: date | None = None
+    day_start: date | None = None   # 近 N 天的起始日（含）
+    teacher_gender: str = ""        # 男老师 / 女老师
     keyword: str = ""
 
     def has_filter(self) -> bool:
         return bool(self.city_id or self.districts or self.subjects
-                    or self.grades or self.day or self.keyword)
+                    or self.grades or self.day or self.day_start
+                    or self.teacher_gender or self.keyword)
 
 
 def parse_query(text: str, today: date | None = None) -> OrderQuery:
@@ -93,7 +100,22 @@ def parse_query(text: str, today: date | None = None) -> OrderQuery:
     subjects = tuple(word for word in _SUBJECTS if word in raw)
     grades = _normalize_grades(word for word in _GRADE_WORDS if word in raw)
 
+    # 老师性别：「男老师/女老师/男老师优先」；只看老师要求，不看学生性别。
+    teacher_gender = ""
+    if "女老师" in raw or "女教师" in raw:
+        teacher_gender = "女"
+    elif "男老师" in raw or "男教师" in raw:
+        teacher_gender = "男"
+
     day = None
+    day_start = None
+    recent = _RECENT_DAYS_RE.search(raw)
+    if recent:
+        token = recent.group(1)
+        count = int(token) if token.isdigit() else _CN_DIGITS.get(token, 0)
+        if 2 <= count <= 30:
+            day = today
+            day_start = today - timedelta(days=count - 1)
     iso = _ISO_DATE_RE.search(raw)
     if iso:
         try:
@@ -117,7 +139,8 @@ def parse_query(text: str, today: date | None = None) -> OrderQuery:
                 pass
 
     return OrderQuery(city_id=city_id, city_name=city_name, districts=districts,
-                      subjects=subjects, grades=grades, day=day)
+                      subjects=subjects, grades=grades, day=day,
+                      day_start=day_start, teacher_gender=teacher_gender)
 
 
 def _request_json(url: str) -> dict:
@@ -142,7 +165,7 @@ class OrderSource:
     def fetch(self, query: OrderQuery, today: date | None = None) -> list[WorkEntry]:
         """抓接口单子并转成 WorkEntry；失败直接抛异常让调用方回退。"""
         today = today or date.today()
-        key = (query.city_id, query.day)
+        key = (query.city_id, query.day, query.day_start)
         now = time.monotonic()
         with self._lock:
             hit = self._cache.get(key)
@@ -170,7 +193,8 @@ class OrderSource:
                     continue
                 created = str(row.get("create_time") or "")
                 row_day = created[:10]
-                if query.day is not None and row_day and row_day < query.day.isoformat():
+                earliest = query.day_start or query.day
+                if earliest is not None and row_day and row_day < earliest.isoformat():
                     stop = True
                     break
                 content = str(row.get("content") or "").strip()
@@ -198,8 +222,22 @@ class OrderSource:
     def _filter(entries: list[WorkEntry], query: OrderQuery) -> list[WorkEntry]:
         result = []
         for entry in entries:
-            if query.day is not None and entry.day != query.day.isoformat():
+            if query.day_start is not None:
+                # 近 N 天：区间内都要，且必须有日期标记（无日期的不猜）。
+                if not entry.day:
+                    continue
+                if not (query.day_start.isoformat() <= entry.day <= query.day.isoformat()):
+                    continue
+            elif query.day is not None and entry.day != query.day.isoformat():
                 continue
+            # 老师性别：只认单子「要求」行里明确写了性别的，避免把女生学生单当男老师单。
+            if query.teacher_gender:
+                lines = [line for line in entry.text.splitlines() if "要求" in line]
+                req = " ".join(lines)
+                wanted = query.teacher_gender + "老师"
+                other = ("女" if query.teacher_gender == "男" else "男") + "老师"
+                if wanted not in req or other in req or "男女不限" in req:
+                    continue
             # 区县必须匹配：问「宝安区」不能把福田/南山的单子发出来。
             if query.districts and not any(d in entry.text for d in query.districts):
                 continue

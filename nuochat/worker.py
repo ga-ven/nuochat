@@ -15,7 +15,7 @@ from . import automation, capture
 from .capture import per_monitor_dpi
 from .chat import (
     TEST_CHAT_TITLE, ConversationStore, is_group_title, is_system_chat, is_test_chat,
-    match_unread_rows, split_reply_chunks, title_key,
+    match_unread_rows, normalize_wechat_emojis, split_reply_chunks, title_key,
 )
 from .config import AppConfig, default_config_path
 from .content import (
@@ -1438,6 +1438,11 @@ class CopilotWorker(QObject):
                 if source == "api":
                     return []
                 return local()
+            if not parsed.city_id:
+                # 没提城市时不抓全国（会把北京等外地单发出来），
+                # 老师组业务在深圳，默认按深圳检索。
+                from dataclasses import replace as _replace
+                parsed = _replace(parsed, city_id=196, city_name="深圳市")
             entries = self.order_source.fetch(parsed)
             if entries:
                 self._last_match_source = "api"
@@ -1551,6 +1556,8 @@ class CopilotWorker(QObject):
         # 模型可能把固定导入里的单子又抄一遍（带 ## 标题），剥掉只留引导语；
         # 原单子统一由程序按原始格式整块发出。
         reply_text = strip_model_copied_orders(reply_text, work_matches)
+        # 模型若仍输出 Unicode emoji，统一换成微信自带表情码（微信里才显示得出来）。
+        reply_text = normalize_wechat_emojis(reply_text)
         if reply_text and reply_text != result.text:
             result = replace(result, text=reply_text)
         try:
