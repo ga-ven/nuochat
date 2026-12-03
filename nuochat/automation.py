@@ -463,6 +463,7 @@ def _set_file_clipboard(path: Path) -> None:
 
 
 def _activate_window(hwnd) -> None:
+    """把微信切到前台。Windows 对后台进程切前台有限制，需要多种方式重试。"""
     target_thread = u32.GetWindowThreadProcessId(hwnd, None)
     current_thread = k32.GetCurrentThreadId()
     attached = False
@@ -470,8 +471,32 @@ def _activate_window(hwnd) -> None:
         attached = bool(u32.AttachThreadInput(current_thread, target_thread, True))
     try:
         u32.BringWindowToTop(hwnd)
-        if not u32.SetForegroundWindow(hwnd):
-            raise RuntimeError("无法临时切换到微信窗口，请在设置中允许附件发送切换焦点后重试")
+        # Windows 只允许「用户刚交互过」或「当前前台进程」切换焦点。
+        # 后台运行时第一次常失败，重试 + 轻点 Alt 可显著提高成功率。
+        for attempt in range(4):
+            if u32.GetForegroundWindow() == hwnd:
+                break
+            if attempt:
+                u32.keybd_event(0x12, 0, 0, 0)      # Alt down
+                u32.keybd_event(0x12, 0, 2, 0)      # Alt up
+                try:
+                    u32.AllowSetForegroundWindow(-1)
+                except Exception:
+                    pass
+            u32.BringWindowToTop(hwnd)
+            if u32.SetForegroundWindow(hwnd):
+                break
+            time.sleep(0.15 + attempt * 0.1)
+        if u32.GetForegroundWindow() != hwnd:
+            # 常规方式失败时再试完整版（含 SW_RESTORE + 前台线程 Attach）。
+            try:
+                _force_foreground(hwnd)
+            except Exception:
+                pass
+        if u32.GetForegroundWindow() != hwnd:
+            raise RuntimeError(
+                "无法把微信窗口切到前台（多行文本粘贴需要真实焦点）。"
+                "请点一下微信窗口后再试，或把回复改成分条短句发送。")
         time.sleep(0.15)
     finally:
         if attached:
