@@ -67,6 +67,47 @@ class WorkDataTests(unittest.TestCase):
         self.assertTrue(any("三年级" in title for title in titles))
         self.assertFalse(any("初二" in title or "初三" in title for title in titles))
 
+    def test_search_excludes_non_tutoring_order_when_subject_named(self):
+        """问「深圳小学家教」不能把同城的司机单当相关单发出去。"""
+        entries = [
+            WorkEntry("单子.md", "深圳司机招聘", "- 地区：深圳南山\n- 岗位：司机 接送"),
+            WorkEntry("单子.md", "单号 1 · 三年级数学", "- 地区：深圳南山\n- 年级：三年级 数学"),
+        ]
+        matches = search_work_entries(entries, "深圳小学家教 一周5次")
+        titles = [item.title for item in matches]
+        self.assertFalse(any("司机" in title for title in titles))
+        # 频次不符的小学单也不该命中：单子没写每周 5 次。
+        self.assertFalse(matches)
+
+    def test_tutoring_intent_excludes_non_tutoring_even_without_subject(self):
+        """客户只说「深圳小学家教」没点学科时，招聘/司机类单也要被排除。"""
+        entries = [
+            WorkEntry("单子.md", "深圳急招司机", "- 地区：深圳南山\n- 岗位：司机 接送\n- 薪资面议"),
+            WorkEntry("单子.md", "单号 1 · 三年级家教", "- 地区：深圳南山\n- 年级：三年级 家教"),
+        ]
+        matches = search_work_entries(entries, "深圳小学家教 一周5次")
+        titles = [item.title for item in matches]
+        self.assertFalse(any("司机" in title or "招聘" in title for title in titles))
+        # 没写频次的教训单也不猜。
+        self.assertFalse(matches)
+
+    def test_plain_query_still_returns_non_tutoring(self):
+        """客户没表达家教意图时（如只问司机），不能被误排除。"""
+        entries = [WorkEntry("单子.md", "深圳司机招聘", "- 地区：深圳南山\n- 岗位：司机 接送")]
+        matches = search_work_entries(entries, "深圳 司机")
+        self.assertEqual([item.title for item in matches], ["深圳司机招聘"])
+
+    def test_search_matches_weekly_times_only_when_order_states_it(self):
+        """客户说一周 5 次：单子必须写明一周 5 次才算匹配。"""
+        entries = [
+            WorkEntry("单子.md", "单号 1 · 三年级数学",
+                      "- 地区：深圳南山\n- 年级：三年级 数学\n- 次数：一周5次"),
+            WorkEntry("单子.md", "单号 2 · 四年级数学",
+                      "- 地区：深圳南山\n- 年级：四年级 数学\n- 次数：一周3次"),
+        ]
+        matches = search_work_entries(entries, "深圳 小学数学 一周5次")
+        self.assertEqual([item.title for item in matches], ["单号 1 · 三年级数学"])
+
     def test_search_ignores_grade_word_in_requirement_text(self):
         """正文里的「高考两科120分」是老师要求，不应把初二单判成高中单。"""
         matches = search_work_entries(self._entries(), "初二数学 深圳")

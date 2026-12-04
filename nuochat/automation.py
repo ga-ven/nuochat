@@ -1,4 +1,5 @@
 import ctypes
+import random
 import re
 import struct
 import time
@@ -174,20 +175,27 @@ def _scaled_client_point(instance, x, y):
     return int(round(x * scale_x)), int(round(y * scale_y))
 
 
+def _jitter_point(x, y):
+    """在点位附近做亚像素级偏移，避免每次精确落到同一像素。"""
+    return int(round(x + random.uniform(-2.0, 2.0))), int(round(y + random.uniform(-2.0, 2.0)))
+
+
 def _click_client(instance, x, y):
     x, y = _scaled_client_point(instance, x, y)
+    x, y = _jitter_point(x, y)
     packed = (int(y) << 16) | (int(x) & 0xFFFF)
     for message, flags in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
         _post_message(instance.hwnd, message, flags, packed)
-        time.sleep(0.02)
+        time.sleep(random.uniform(0.015, 0.035))
 
 
 def _click_client_sync(instance, x, y):
     x, y = _scaled_client_point(instance, x, y)
+    x, y = _jitter_point(x, y)
     packed = (int(y) << 16) | (int(x) & 0xFFFF)
     for message, flags in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
         u32.SendMessageW(instance.hwnd, message, flags, packed)
-        time.sleep(0.03)
+        time.sleep(random.uniform(0.02, 0.05))
 
 
 def _window_key(hwnd, vk, key_up=False):
@@ -203,9 +211,39 @@ def _press_ctrl_end(hwnd):
     _window_key(hwnd, 0x11, key_up=True)
 
 
+# 打字节奏参数：模拟人手按字速度，避免固定间隔被统计出程序特征。
+_TYPE_DELAY_CJK = (0.09, 0.26)      # 汉字/全角：主间隔区间
+_TYPE_DELAY_ASCII = (0.05, 0.16)    # 拉丁字母/数字
+_TYPE_DELAY_SPACE = (0.03, 0.09)    # 空格
+_TYPE_PAUSE_PUNCT = (0.15, 0.4)     # 标点后的短停顿
+_TYPE_PAUSE_THINK = (0.6, 1.5)      # 偶发“思考”停顿
+_TYPE_THINK_CHANCE = 0.08           # 每个字符触发思考停顿的概率
+_TYPE_JITTER_CHANCE = 0.12          # 偶发的一次性抖动（手抖）概率
+_TYPE_JITTER = (0.1, 0.35)
+
+
+def _is_cjk(character):
+    return ord(character) > 0x2E7F
+
+
+def _typing_delay(character):
+    """按字符类型给出一个带随机抖动的主间隔。"""
+    if character in " \u3000":
+        low, high = _TYPE_DELAY_SPACE
+    elif _is_cjk(character):
+        low, high = _TYPE_DELAY_CJK
+    else:
+        low, high = _TYPE_DELAY_ASCII
+    delay = random.uniform(low, high)
+    if random.random() < _TYPE_JITTER_CHANCE:
+        delay += random.uniform(*_TYPE_JITTER)
+    return delay
+
+
 def _type_text(hwnd, text):
     # 后台窗口不响应全局粘贴，同步投递字符可保留用户当前前台窗口。
-    for character in text:
+    text = text or ""
+    for index, character in enumerate(text):
         code = ord(character)
         units = [code]
         if code > 0xFFFF:
@@ -213,7 +251,11 @@ def _type_text(hwnd, text):
             units = [0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF)]
         for unit in units:
             u32.SendMessageW(hwnd, 0x102, unit, 1)
-        time.sleep(0.01)
+        time.sleep(_typing_delay(character))
+        if character in "，。！？、,.!?;；\n":
+            time.sleep(random.uniform(*_TYPE_PAUSE_PUNCT))
+        elif random.random() < _TYPE_THINK_CHANCE:
+            time.sleep(random.uniform(*_TYPE_PAUSE_THINK))
 
 
 class _LastInputInfo(ctypes.Structure):
@@ -362,7 +404,7 @@ def fill_reply(instance_id, area, text, at_target=None):
     try:
         relative_x, relative_y = _input_position(instance, area)
         _click_client(instance, relative_x, relative_y)
-        time.sleep(0.1)
+        time.sleep(random.uniform(0.08, 0.2))
         _press_ctrl_end(instance.hwnd)
         if at_target:
             _mention_via_picker(instance.hwnd, at_target)
@@ -408,7 +450,8 @@ def send_filled_reply(instance_id, area):
         instance = resolve_instance(instance_id)
         if u32.IsIconic(instance.hwnd):
             raise RuntimeError("微信窗口已最小化，请恢复窗口后再发送；程序不会自动弹出窗口")
-        time.sleep(0.2)
+        # 输入完到点发送之间留一段“看一眼再发”的停顿，避免零延迟发出。
+        time.sleep(random.uniform(0.4, 1.2))
         frame, _ = grab(instance.hwnd)
         if frame is None:
             raise RuntimeError("发送前画面抓取失败，请手动确认后发送")

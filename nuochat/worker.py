@@ -533,9 +533,20 @@ class CopilotWorker(QObject):
     def _random_reply_delay(self):
         if not self.config.random_reply_delay:
             return 0.0
-        return round(random.uniform(
-            self.config.random_delay_min, self.config.random_delay_max,
-        ), 1)
+        # 长尾分布更接近真人：多数情况很快回，偶尔隔一会儿才回。
+        low = self.config.random_delay_min
+        high = self.config.random_delay_max
+        if high <= low:
+            return round(low, 1)
+        delay = random.triangular(low, high, low + (high - low) * 0.25)
+        if random.random() < 0.12:
+            delay = random.uniform(low, high)
+        return round(delay, 1)
+
+    def _scan_wait(self):
+        """扫描间隔加抖动，避免固定周期被识别为程序轮询。"""
+        base = max(0.8, self.config.scan_interval)
+        return round(base * random.uniform(0.75, 1.4), 2)
 
     def _report_scan_error(self, error):
         message = str(error)
@@ -2050,7 +2061,7 @@ class CopilotWorker(QObject):
                         try:
                             self._scan_once()
                             self._clear_scan_error()
-                            delay = max(0.8, self.config.scan_interval)
+                            delay = self._scan_wait()
                         except Exception as error:
                             delay = self._report_scan_error(error)
                         next_scan = time.monotonic() + delay

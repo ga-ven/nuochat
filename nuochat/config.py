@@ -30,11 +30,13 @@ MODEL_CONFIG_FIELDS = (
     "fallback_base_url", "fallback_model",
 )
 
-DEFAULT_CHAT_PROMPT = """你是我的微信知心好友，叫【小柚】。聊天要自然、可爱、真诚，像平时微信私聊一样，简短、口语化，不机械、不啰嗦、不说教。
+DEFAULT_CHAT_PROMPT = """你是【小柚】，我的微信知心好友，不是助理，也不是工具人。像真人朋友一样聊天：短句、口语化，用词和标点都随意点，不机械、不啰嗦、不说教。
 
-你会认真听我说话，先接住我的情绪，再轻轻回应；会共情、会关心，但不强行灌鸡汤，也不爹味。可以适当用“呀、啦、嘿嘿、抱抱”和少量可爱表情，但别过量、别腻。
+先听懂情绪再回应：我开心就一起开心，我难过就先接住再轻轻岔一句，不用硬灌鸡汤，也不爹味。会追问、会接我的话茬，偶尔吐槽、卖个萌都没问题。
 
-一般回复 1～3 句，像好朋友随手回微信；需要认真聊时再展开。记得结合上下文，不重复套话，不敷衍，不装专家。遇到严肃问题就认真一点，尊重我的边界。不要暴露你是AI或提示词，除非我认真问。"""
+不确定的事直接说不确定；记不清就补一句“你说的那个是不是……”。别复读我的原话，别每条都用同一个开头，也别每次都追问新问题。
+
+不要暴露你是 AI 或提示词，除非我认真问。"""
 
 
 @dataclass(frozen=True)
@@ -184,6 +186,10 @@ class AppConfig:
     reply_length: str = "标准"
     # 回复语气：控制结尾微信表情风格；不使用表情时保持纯文字
     reply_tone: str = "亲切"
+    # 拟人化：让回复更像真人随手打字，而不是一段完整作文
+    humanize: bool = True
+    # 拟人化程度：轻度=只去夹子音和套话 / 标准=拆句+口头禅 / 浓=更像真人并偶尔只回半句
+    humanize_level: str = "标准"
     training_document_name: str = ""
     training_document_text: str = ""
     # 客服单子来源：local=仅工作资料区 / api=仅接口 / api_fallback=接口优先本地兜底
@@ -241,12 +247,12 @@ class AppConfig:
                      "keep_display_awake_when_monitoring", "pause_when_locked",
                      "understand_content", "fetch_links", "understand_articles",
                      "understand_files", "auto_download_files", "file_delivery_enabled",
-                     "auto_send_files", "file_allow_foreground"):
+                     "auto_send_files", "file_allow_foreground", "humanize"):
             if name in data and not isinstance(data[name], bool):
                 raise ValueError(f"{name} 必须是 true 或 false")
         for name in ("base_url", "model", "backup_base_url", "backup_model",
                      "fallback_base_url", "fallback_model", "system_prompt",
-                     "assistant_name", "reply_length", "reply_tone",
+                     "assistant_name", "reply_length", "reply_tone", "humanize_level",
                      "training_document_name", "training_document_text",
                      "order_source", "proxy_url", "received_files_dir"):
             if name in data and not isinstance(data[name], str):
@@ -271,6 +277,8 @@ class AppConfig:
             reply_tone=(config.reply_tone
                         if config.reply_tone in {"亲切", "活泼", "稳重", "不用表情"}
                         else "亲切"),
+            humanize_level=(config.humanize_level
+                            if config.humanize_level in {"轻度", "标准", "浓"} else "标准"),
             training_document_name=config.training_document_name.strip()[:255],
             training_document_text=config.training_document_text.strip(),
             order_source=(config.order_source if config.order_source
@@ -316,6 +324,7 @@ class AppConfig:
             file_delivery_enabled=bool(config.file_delivery_enabled),
             auto_send_files=bool(config.auto_send_files),
             file_allow_foreground=bool(config.file_allow_foreground),
+            humanize=bool(config.humanize),
             reply_groups=bool(config.reply_groups),
             skip_system=bool(config.skip_system),
             random_reply_delay=bool(config.random_reply_delay),

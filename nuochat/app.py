@@ -681,6 +681,22 @@ class CopilotWindow(QMainWindow):
         tone_hint.setWordWrap(True)
         layout.addWidget(self.reply_tone)
         layout.addWidget(tone_hint)
+        self.humanize = QCheckBox("拟人化：让回复更像真人随手打字")
+        self.humanize.setToolTip(
+            "开启后强制去掉客服腔（亲/您/很高兴为您服务），改用短句口语；业务规则仍然优先"
+        )
+        layout.addWidget(self.humanize)
+        self.humanize_level = QComboBox()
+        self.humanize_level.addItems(["轻度", "标准", "浓"])
+        self.humanize_level.setToolTip("拟人化程度：轻度只去套话 / 标准拆句加口头禅 / 浓更接近真人聊天")
+        layout.addWidget(self.humanize_level)
+        humanize_hint = QLabel(
+            "拟人化程度：轻度（只去掉套话和客服腔）/ 标准（短句口语、带语气词）"
+            "/ 浓（长短句混排，偶尔只回半句）。"
+        )
+        humanize_hint.setObjectName("hint")
+        humanize_hint.setWordWrap(True)
+        layout.addWidget(humanize_hint)
         prompt_box = QGroupBox("客服提示词")
         prompt_layout = QVBoxLayout(prompt_box)
         prompt_layout.setContentsMargins(8, 8, 8, 8)
@@ -1977,6 +1993,10 @@ class CopilotWindow(QMainWindow):
         self.reply_tone.setCurrentText(
             config.reply_tone if config.reply_tone
             in {"亲切", "活泼", "稳重", "不用表情"} else "亲切")
+        self.humanize.setChecked(config.humanize)
+        self.humanize_level.setCurrentText(
+            config.humanize_level
+            if config.humanize_level in {"轻度", "标准", "浓"} else "标准")
         index = self.order_source_combo.findData(config.order_source)
         self.order_source_combo.setCurrentIndex(index if index >= 0 else 0)
         self.training_document_name = config.training_document_name
@@ -2055,6 +2075,8 @@ class CopilotWindow(QMainWindow):
             field.editingFinished.connect(self._save_silently)
         self.system_prompt.textChanged.connect(schedule)
         self.reply_tone.currentIndexChanged.connect(schedule)
+        self.humanize.stateChanged.connect(schedule)
+        self.humanize_level.currentIndexChanged.connect(schedule)
         self.order_source_combo.currentIndexChanged.connect(schedule)
         for spin in (
             self.context_messages, self.scan_interval, self.cooldown, self.random_delay_min,
@@ -2114,6 +2136,8 @@ class CopilotWindow(QMainWindow):
             assistant_name=self.assistant_name.text().strip()[:100],
             reply_length=self.reply_length.currentText(),
             reply_tone=self.reply_tone.currentText(),
+            humanize=self.humanize.isChecked(),
+            humanize_level=self.humanize_level.currentText(),
             training_document_name=self.training_document_name,
             training_document_text=self.training_document_text,
             order_source=self.order_source_combo.currentData() or "api_fallback",

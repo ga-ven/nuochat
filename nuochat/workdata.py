@@ -64,8 +64,52 @@ def _grade_source(entry):
     return "\n".join(lines)
 
 
-# 非教学类条目：用户问某个学段的学科单时不该混进来。
-_NON_TUTORING_RE = re.compile(r"司机|接送|外教|保姆|保洁|做饭|陪玩")
+# 非教学类条目：用户问家教单时不该混进来。
+_NON_TUTORING_RE = re.compile(r"司机|接送|保姆|保洁|做饭|陪玩|招聘|急招|岗位|薪资面议|五险")
+
+# 家教类意图：客户明确在找家教/补课/老师或提到学科、学段时，
+# 只要单子是非教学类（司机/招聘/保姆等）就排除，不必等客户点明具体学科。
+_TUTORING_INTENT_RE = re.compile(r"家教|辅导|补课|补习|老师|教师|上课|一对一|1对1")
+_TUTORING_GRADE_WORDS = ("小学", "初中", "高中", "幼儿", "一年级", "二年级", "三年级",
+                         "四年级", "五年级", "六年级", "初一", "初二", "初三",
+                         "高一", "高二", "高三", "小一", "小二", "小三", "小四",
+                         "小五", "小六")
+
+# 学科关键词：提问点名学科时，命中的单子正文也必须含该学科，
+# 避免「深圳小学家教」把同城司机单/外教单当相关单发出去。
+_SUBJECT_WORDS = ("数学", "英语", "语文", "物理", "化学", "物化", "科学", "政治",
+                  "历史", "地理", "生物", "全科", "奥数", "编程", "美术", "音乐")
+
+# 每周次数：客户「一周5次」，单子正文「一周三次 / 一周2-3次」
+_WEEKLY_RE = re.compile(
+    r"(?:一周|每周|每个星期|一星期)\s*([0-9一二三四五六七八九十]+)\s*次")
+_WEEKLY_IN_ORDER_RE = re.compile(
+    r"(?:一周|每周|每个星期|一星期)\s*([0-9一二三四五六七八九十]+(?:\s*[-~至]\s*[0-9一二三四五六七八九十]+)?)\s*次")
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _cn_digit(token):
+    token = (token or "").strip()
+    if token.isdigit():
+        return int(token)
+    return _CN_DIGITS.get(token, 0)
+
+
+def _order_weekly_counts(text):
+    """单子正文里的每周次数集合；「2-3次」视为 2、3 都符合。"""
+    counts = set()
+    for match in _WEEKLY_IN_ORDER_RE.finditer(text or ""):
+        for part in re.split(r"\s*[-~至]\s*", match.group(1)):
+            value = _cn_digit(part)
+            if 1 <= value <= 7:
+                counts.add(value)
+    return counts
+
+
+def _query_weekly_times(query):
+    match = _WEEKLY_RE.search(query or "")
+    return _cn_digit(match.group(1)) if match else 0
 
 
 @dataclass(frozen=True)
@@ -263,6 +307,16 @@ def search_work_entries(entries, query, max_items=DEFAULT_MAX_ITEMS,
     query_day = _query_day(query, today)
     if not tokens or not entries:
         return []
+    wanted_subjects = {word for word in _SUBJECT_WORDS if word in (query or "")}
+    wanted_weekly = _query_weekly_times(query)
+    # 客户在问家教时（点明家教/辅导/老师，或提到学科、学段），
+    # 非教学类单子一律排除，避免把司机/招聘单当成相关单发出去。
+    tutoring_intent = bool(
+        wanted_subjects
+        or _TUTORING_INTENT_RE.search(query or "")
+        or any(word in (query or "") for word in _TUTORING_GRADE_WORDS)
+        or _grade_groups(query or "")
+    )
     scored = []
     for entry in entries:
         # 提问指名日期时只召回该日期的条目；没日期标记的资料不参与日期筛选。
@@ -271,6 +325,15 @@ def search_work_entries(entries, query, max_items=DEFAULT_MAX_ITEMS,
         haystack = f"{entry.title}\n{entry.text}".lower()
         hits = [token for token in tokens if token in haystack]
         if not hits:
+            continue
+        entry_text = f"{entry.title}\n{entry.text}"
+        if tutoring_intent and _NON_TUTORING_RE.search(entry_text):
+            continue
+        # 问学科时必须命中对应学科单。
+        if wanted_subjects and not any(word in haystack for word in wanted_subjects):
+            continue
+        # 问每周次数时，单子正文必须写明相同次数；没写频次的不猜。
+        if wanted_weekly and wanted_weekly not in _order_weekly_counts(entry.text):
             continue
         score = float(len(hits))
         # 标题命中权重更高：标题通常就是「单号 3 · 初二数学」这类关键索引。

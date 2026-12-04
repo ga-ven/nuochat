@@ -37,7 +37,11 @@ class AutomationTests(unittest.TestCase):
                       if item.args[1] == 0x102]
         self.assertEqual(characters, [ord("中"), 0xD83D, 0xDE00])
         self.assertEqual(user32.PostMessageW.call_count, 3)
-        self.assertEqual(user32.PostMessageW.call_args_list[0].args[3], (642 << 16) | 500)
+        # 输入框落点带 ±2px 抖动：断言落在目标区域，而非精确像素。
+        packed = user32.PostMessageW.call_args_list[0].args[3]
+        click_x, click_y = packed & 0xFFFF, packed >> 16
+        self.assertLessEqual(abs(click_x - 500), 3)
+        self.assertLessEqual(abs(click_y - 642), 3)
         self.assertEqual(
             [item.args[1] for item in user32.SendMessageW.call_args_list[:4]],
             [0x100, 0x100, 0x101, 0x101],
@@ -114,8 +118,11 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(user32.SendMessageW.call_count, 3)
         self.assertEqual(user32.SendMessageW.call_args_list[-1].args[:3],
                          (self.instance.hwnd, 0x0202, 0))
-        self.assertEqual(user32.SendMessageW.call_args_list[-1].args[3],
-                         (631 << 16) | 956)
+        # 落点带 ±2px 随机抖动：断言落在发送按钮区域内，而非精确像素。
+        packed = user32.SendMessageW.call_args_list[-1].args[3]
+        click_x, click_y = packed & 0xFFFF, packed >> 16
+        self.assertLessEqual(abs(click_x - 956), 3)
+        self.assertLessEqual(abs(click_y - 631), 3)
 
     def test_send_stops_when_button_is_not_available(self):
         frame = np.zeros((700, 1000, 3), dtype=np.uint8)

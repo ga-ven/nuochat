@@ -112,6 +112,33 @@ _TONE_RULES = {
     "不用表情": "【回复语气】保持纯文字，不使用任何表情符号或表情文字。",
 }
 
+# 拟人化规则：只加「怎么说」，不加「说什么」，业务规则仍然优先。
+_HUMANIZE_RULES = {
+    "轻度": (
+        "【像真人打字】用口语说话，不用“亲、您、尊敬的客户”这类客服腔，"
+        "也不要每句都工整对仗。不要出现“作为AI/很高兴为您服务/希望对您有帮助”。"
+        "意思说清楚就行，不必凑满一整段。"
+    ),
+    "标准": (
+        "【像真人打字】像朋友随手发微信：短句、口语、偶尔带语气词（呀、哈哈、欸、嗯呢）。"
+        "不要客服腔（“亲”“您”“感谢咨询”“很高兴为您服务”），不要列点式作文，"
+        "不要每条都先总结再分点。可以只回重点，必要时再补一句。"
+        "标点自然一点，不滥用感叹号和波浪号。"
+    ),
+    "浓": (
+        "【像真人打字】完全按真人聊天的手感来写：长短句混着来，偶尔只回半句或一个语气词，"
+        "可以用“嗯…”“哈哈哈”“欸？”这种。会接话茬、会反问、会吐槽一两句。"
+        "绝不使用客服模板腔，也不要把话说得面面俱到；宁可少说一句，也不要像标准答案。"
+    ),
+}
+
+
+def _humanize_rule(config):
+    if not getattr(config, "humanize", True):
+        return ""
+    level = getattr(config, "humanize_level", "标准")
+    return _HUMANIZE_RULES.get(level, _HUMANIZE_RULES["标准"])
+
 
 def _today_context(today=None):
     """让模型知道「今天/昨天」指哪天，避免把用户的时间提问当成模糊表述。"""
@@ -129,12 +156,21 @@ def build_model_messages(title, lines, config, images=None, references=None,
     prompt = config.model_system_prompt + _today_context(today) + f"\n当前会话：{title}"
     if work_context:
         prompt += work_context
+    else:
+        prompt += (
+            "\n【没有匹配单子】本轮没有检索到任何符合客户条件的单子。"
+            "禁止凭空编造、列举或转发任何单子内容（包括地区、学段、薪酬、频次等字段）。"
+            "一句话如实说明暂时没有符合条件的单子，并问清或建议可放宽的关键条件即可。"
+        )
     length_rule = _LENGTH_RULES.get(
         getattr(config, "reply_length", "标准"), _LENGTH_RULES["标准"])
     prompt += "\n【回复长度】" + length_rule
     tone_rule = _TONE_RULES.get(
         getattr(config, "reply_tone", "亲切"), _TONE_RULES["亲切"])
     prompt += "\n" + tone_rule
+    humanize_rule = _humanize_rule(config)
+    if humanize_rule:
+        prompt += "\n" + humanize_rule
     group_chat = is_group_title(title) or any(
         getattr(line, "sender", "") for line in lines
     )

@@ -218,7 +218,8 @@ class WorkerTests(unittest.TestCase):
             random_delay_min=10.0, random_delay_max=15.0,
         )
         worker._send = Mock()
-        with patch("nuochat.worker.random.uniform", return_value=12.0), \
+        with patch("nuochat.worker.random.triangular", return_value=12.0), \
+                patch("nuochat.worker.random.random", return_value=0.5), \
                 patch("nuochat.worker.time.monotonic", return_value=100.0):
             worker._generate_reply("wechat:1:2", "客户甲", "客户问题", [])
         worker._send.assert_not_called()
