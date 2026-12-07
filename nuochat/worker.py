@@ -34,8 +34,8 @@ from .safety import ReplyGuard
 from .stats import ActivityRecord, MediaPreview
 from .ordersource import OrderSource, parse_query, to_matches
 from .workdata import (
-    WorkEntry, format_order_message, format_work_hints, load_work_entries,
-    search_work_entries, strip_model_copied_orders,
+    WorkEntry, format_lead_line, format_order_message, format_work_hints,
+    load_work_entries, search_work_entries, strip_model_copied_orders,
 )
 
 
@@ -1567,6 +1567,9 @@ class CopilotWorker(QObject):
         # 模型可能把固定导入里的单子又抄一遍（带 ## 标题），剥掉只留引导语；
         # 原单子统一由程序按原始格式整块发出。
         reply_text = strip_model_copied_orders(reply_text, work_matches)
+        # 命中单子时，引导语改由程序生成，条数保证准确，不让模型自由写数字。
+        if work_matches:
+            reply_text = format_lead_line(work_matches)
         # 模型若仍输出 Unicode emoji，统一换成微信自带表情码（微信里才显示得出来）。
         reply_text = normalize_wechat_emojis(reply_text)
         if reply_text and reply_text != result.text:

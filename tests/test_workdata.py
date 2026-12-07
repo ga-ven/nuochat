@@ -6,8 +6,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from nuochat.workdata import (
-    WorkEntry, format_order_message, format_work_hints, format_work_matches,
-    load_work_entries, search_work_entries, strip_model_copied_orders, work_dir,
+    WorkEntry, format_lead_line, format_order_message, format_work_hints,
+    format_work_matches, load_work_entries, search_work_entries,
+    strip_model_copied_orders, work_dir,
 )
 
 
@@ -107,6 +108,17 @@ class WorkDataTests(unittest.TestCase):
         ]
         matches = search_work_entries(entries, "深圳 小学数学 一周5次")
         self.assertEqual([item.title for item in matches], ["单号 1 · 三年级数学"])
+
+    def test_search_matches_split_weekly_times(self):
+        """单子写「周三两次，周末两次」共 4 次时，客户问一周 4 次应命中。"""
+        entries = [
+            WorkEntry("单子.md", "单号 1 · 小五数学",
+                      "- 地区：深圳南山\n- 时间：周三两次，周末两次"),
+            WorkEntry("单子.md", "单号 2 · 小五数学",
+                      "- 地区：深圳南山\n- 时间：周三两次，周末一次"),
+        ]
+        matches = search_work_entries(entries, "深圳 小五数学 一周4次")
+        self.assertEqual([item.title for item in matches], ["单号 1 · 小五数学"])
 
     def test_search_ignores_grade_word_in_requirement_text(self):
         """正文里的「高考两科120分」是老师要求，不应把初二单判成高中单。"""
@@ -288,6 +300,12 @@ class WorkDataTests(unittest.TestCase):
         self.assertEqual(message.count("\n\n"), 1)
         self.assertIn("【学生】男孩\n【薪酬】260/次", message)
         self.assertTrue(message.startswith("【H深圳初二数学】"))
+
+    def test_format_lead_line_counts_matches(self):
+        """引导语由程序生成，条数等于实际命中数。"""
+        matches = [object(), object(), object()]
+        self.assertIn("3", format_lead_line(matches))
+        self.assertEqual(format_lead_line([]), "")
 
     def test_legacy_dir_migration(self):
         """旧「工作资料」目录自动改名为「工作资料区」。"""

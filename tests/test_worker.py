@@ -75,7 +75,7 @@ class WorkerTests(unittest.TestCase):
 
         self.assertEqual(len(drafts), 1)
         draft = drafts[0]
-        self.assertEqual(draft.text, "今天有1份符合的单，原文发您：")
+        self.assertEqual(draft.text, "找到1份符合的单，原文发您：")
         self.assertEqual(len(draft.literal_texts), 1)
         text_steps = [value for kind, value in draft.steps if kind == "text"]
         self.assertTrue(text_steps[-1].startswith("🔥上门家教"))

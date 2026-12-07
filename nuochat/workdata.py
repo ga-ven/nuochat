@@ -85,7 +85,7 @@ _WEEKLY_RE = re.compile(
     r"(?:一周|每周|每个星期|一星期)\s*([0-9一二三四五六七八九十]+)\s*次")
 _WEEKLY_IN_ORDER_RE = re.compile(
     r"(?:一周|每周|每个星期|一星期)\s*([0-9一二三四五六七八九十]+(?:\s*[-~至]\s*[0-9一二三四五六七八九十]+)?)\s*次")
-_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+_CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
               "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 
 
@@ -110,6 +110,36 @@ def _order_weekly_counts(text):
 def _query_weekly_times(query):
     match = _WEEKLY_RE.search(query or "")
     return _cn_digit(match.group(1)) if match else 0
+
+
+# 分次写法：「周三两次，周末两次」「周一到周五晚上」这类没有「一周N次」的表述。
+_WEEKDAY_HIT_RE = re.compile(r"(?:周|星期)[一二三四五六日天末]")
+_TIMES_PER_HIT_RE = re.compile(r"([0-9一二两三四五六七八九十]+)\s*(?:次|节)")
+
+
+def _weekly_matches(wanted, text):
+    """判断单子每周次数是否与客户要求一致。
+
+    除了「一周N次」「一周2-3次」，还要认「周三两次，周末两次」这种分段写法：
+    单子若把频次拆在多个短句里，按这些短句的次数相加比较。
+    """
+    text = text or ""
+    if wanted in _order_weekly_counts(text):
+        return True
+    pieces = [piece for piece in re.split(r"[。；;，,\n]", text) if _WEEKDAY_HIT_RE.search(piece)]
+    if not pieces:
+        return False
+    total = 0
+    for piece in pieces:
+        # 先剔除「周三」「星期天」这类星期词，否则数字会把星期字一起吞进次数。
+        piece = _WEEKDAY_HIT_RE.sub("", piece)
+        count_match = _TIMES_PER_HIT_RE.search(piece)
+        if count_match:
+            total += _cn_digit(count_match.group(1))
+        else:
+            # 只写了「周三晚上」没写次数，按 1 次计。
+            total += 1
+    return total == wanted
 
 
 @dataclass(frozen=True)
@@ -333,7 +363,7 @@ def search_work_entries(entries, query, max_items=DEFAULT_MAX_ITEMS,
         if wanted_subjects and not any(word in haystack for word in wanted_subjects):
             continue
         # 问每周次数时，单子正文必须写明相同次数；没写频次的不猜。
-        if wanted_weekly and wanted_weekly not in _order_weekly_counts(entry.text):
+        if wanted_weekly and not _weekly_matches(wanted_weekly, entry.text):
             continue
         score = float(len(hits))
         # 标题命中权重更高：标题通常就是「单号 3 · 初二数学」这类关键索引。
@@ -413,6 +443,17 @@ def strip_model_copied_orders(reply_text, matches):
     return ""
 
 
+def format_lead_line(matches, source_label="工作资料区"):
+    """程序直接生成引导语，内含准确的命中条数，不交给模型写。
+
+    模型自由生成数字容易写错（命中 3 条却写「1 份」），
+    这里按实际条数拼一句，客户能直接对上下面原文的条数。
+    """
+    if not matches:
+        return ""
+    return f"找到{len(matches)}份符合的单，原文发您："
+
+
 def format_order_message(matches):
     """把命中单子合并成一条可直接转发的消息，字段逐行保留原格式。"""
     blocks = []
@@ -438,6 +479,8 @@ def format_work_hints(matches):
         "【输出硬规则】\n"
         "- 这些条目的完整原文会由程序原样附在你的回复之后，用户要的就是可直接转发的原文。\n"
         "- 你只输出一句简短引导语（不超过 30 字），例如「今天有 2 份符合的单，原文发您：」。\n"
+        f"- 引导语里的数量必须等于 {len(matches)}，不要写错、不要另起标题；"
+        "客户能直接数到下面的原文条数。\n"
         "- 严禁概括、编号、复述、改写条目的任何字段或内容；不要输出「1.」「2.」清单，"
         "也不要总结薪酬、时间、要求等细节。"
     )
