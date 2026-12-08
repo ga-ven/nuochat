@@ -2452,6 +2452,32 @@ class ContentWorkerTests(unittest.TestCase):
         self.assertFalse(worker._valid_title("项目群（3）", "项目群（4）"))
         self.assertFalse(worker._valid_title("", "客户甲"))
 
+    def test_confirm_current_chat_retries_transient_title_misread(self):
+        """标题 OCR 偶发读空时重试，不能把一次误读当成会话已切换。"""
+        worker = self.make_worker()
+        worker._snapshot = Mock(return_value=(Mock(), Mock(), Mock()))
+        ocr = Mock()
+        ocr.title.side_effect = ["", "家教智能客服测试(7)"]
+        worker._get_ocr = Mock(return_value=ocr)
+        with patch("nuochat.worker.time.sleep"):
+            ok, _, _, _, actual = worker._confirm_current_chat(
+                "wechat:1:2", "家教智能客服测试(7)")
+        self.assertTrue(ok)
+        self.assertEqual(actual, "家教智能客服测试(7)")
+
+    def test_confirm_current_chat_rejects_real_switch(self):
+        """标题连续多次不符才判定会话切换。"""
+        worker = self.make_worker()
+        worker._snapshot = Mock(return_value=(Mock(), Mock(), Mock()))
+        ocr = Mock()
+        ocr.title.return_value = "另一个会话"
+        worker._get_ocr = Mock(return_value=ocr)
+        with patch("nuochat.worker.time.sleep"):
+            ok, _, _, _, actual = worker._confirm_current_chat(
+                "wechat:1:2", "家教智能客服测试(7)")
+        self.assertFalse(ok)
+        self.assertEqual(actual, "另一个会话")
+
     def test_scan_skips_generation_when_content_view_cannot_be_closed(self):
         worker = self.make_worker(understand_articles=True)
         line = MessageLine("in", "公众号文章：课程说明", 20)

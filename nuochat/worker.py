@@ -651,6 +651,24 @@ class CopilotWorker(QObject):
             return True
         return found_base.startswith(wanted) and len(found_base) - len(wanted) >= 2
 
+    def _confirm_current_chat(self, instance_id, title, attempts=3, delay=0.4):
+        """发送前复核当前会话。
+
+        消息区重绘的瞬间，标题 OCR 可能偶发读空或读错；一次不符就判定
+        会话切换会把「已发出第一条、剩余未发」误报成发送失败。这里连续
+        读取多次，任意一次匹配即放行，全部不符才算真的切换。
+        """
+        actual = ""
+        instance = frame = area = None
+        for attempt in range(max(1, attempts)):
+            instance, frame, area = self._snapshot(instance_id)
+            actual = self._get_ocr().title(frame, area)
+            if self._valid_title(title, actual):
+                return True, instance, frame, area, actual
+            if attempt + 1 < attempts:
+                time.sleep(delay)
+        return False, instance, frame, area, actual
+
     @staticmethod
     def _body_digest(frame, area):
         height, width = frame.shape[:2]
@@ -1854,10 +1872,12 @@ class CopilotWorker(QObject):
                     self.signals.status.emit(
                         f"Windows 会话已锁屏，剩余内容将在解锁后继续发送：{draft.title}")
                     return False
-                instance, frame, area = self._snapshot(draft.instance_id)
-                actual = self._get_ocr().title(frame, area)
-                if not self._valid_title(draft.title, actual):
-                    raise RuntimeError("会话已切换，为避免发错对象已停止")
+                ok, instance, frame, area, actual = self._confirm_current_chat(
+                    draft.instance_id, draft.title)
+                if not ok:
+                    raise RuntimeError(
+                        "会话已切换，为避免发错对象已停止"
+                        f"（当前窗口：{actual or '未识别'}）")
                 kind, value = steps[index]
                 if kind == "text":
                     self.signals.status.emit(
