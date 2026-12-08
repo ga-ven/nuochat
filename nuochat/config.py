@@ -192,8 +192,8 @@ class AppConfig:
     humanize_level: str = "标准"
     training_document_name: str = ""
     training_document_text: str = ""
-    # 客服单子来源：local=仅工作资料区 / api=仅接口 / api_fallback=接口优先本地兜底
-    order_source: str = "api_fallback"
+    # 客服单子来源：local=仅工作资料区 / api=仅接口（不回退本地）
+    order_source: str = "api"
     temperature: float = 0.4
     context_messages: int = 16
     monitoring: bool = True
@@ -281,8 +281,9 @@ class AppConfig:
                             if config.humanize_level in {"轻度", "标准", "浓"} else "标准"),
             training_document_name=config.training_document_name.strip()[:255],
             training_document_text=config.training_document_text.strip(),
-            order_source=(config.order_source if config.order_source
-                          in {"local", "api", "api_fallback"} else "api_fallback"),
+            order_source=(config.order_source
+                          if config.order_source in {"local", "api"}
+                          else "api"),
             proxy_url=config.proxy_url.strip(),
             received_files_dir=config.received_files_dir.strip(),
             content_timeout=min(60.0, max(5.0, float(config.content_timeout))),

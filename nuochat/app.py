@@ -625,8 +625,7 @@ class CopilotWindow(QMainWindow):
         source_row = QHBoxLayout()
         source_row.setSpacing(8)
         self.order_source_combo = QComboBox()
-        self.order_source_combo.addItem("接口优先 + 本地兜底（推荐）", "api_fallback")
-        self.order_source_combo.addItem("仅单子接口", "api")
+        self.order_source_combo.addItem("仅单子接口（推荐）", "api")
         self.order_source_combo.addItem("仅本地工作资料区", "local")
         self.order_source_combo.setToolTip(
             "客户问单子时从哪里找单：接口按提问实时筛选（5 分钟缓存），本地为工作资料区文档"
@@ -2140,7 +2139,7 @@ class CopilotWindow(QMainWindow):
             humanize_level=self.humanize_level.currentText(),
             training_document_name=self.training_document_name,
             training_document_text=self.training_document_text,
-            order_source=self.order_source_combo.currentData() or "api_fallback",
+            order_source=self.order_source_combo.currentData() or "api",
             temperature=self.temperature.value(),
             monitoring=self.monitoring.isChecked(),
             dark_mode=self.dark_mode,

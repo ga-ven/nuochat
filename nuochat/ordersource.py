@@ -159,7 +159,9 @@ def parse_query(text: str, today: date | None = None) -> OrderQuery:
 
     # 老师性别：「男老师/女老师/男老师优先」；只看老师要求，不看学生性别。
     teacher_gender = ""
-    if "女老师" in raw or "女教师" in raw:
+    if "男女不限" in raw or "不限性别" in raw or "性别不限" in raw:
+        teacher_gender = "不限"
+    elif "女老师" in raw or "女教师" in raw:
         teacher_gender = "女"
     elif "男老师" in raw or "男教师" in raw:
         teacher_gender = "男"
@@ -308,17 +310,20 @@ class OrderSource:
             elif query.day is not None and entry.day != query.day.isoformat():
                 continue
             # 老师性别：只认单子「要求」行里明确写了性别的，避免把女生学生单当男老师单。
-            if query.teacher_gender:
+            if query.teacher_gender and query.teacher_gender != "不限":
                 # 接口单优先用结构化 teacher_gender 字段（值如「男」「女」「不限」）
                 if entry.teacher_gender:
-                    if query.teacher_gender not in entry.teacher_gender:
+                    entry_gender = entry.teacher_gender
+                    if not ("不限" in entry_gender or query.teacher_gender in entry_gender):
                         continue
                 else:
-                    lines = [line for line in entry.text.splitlines() if "要求" in line]
-                    req = " ".join(lines)
+                    req = _teacher_gender_text(entry.text)
                     wanted = query.teacher_gender + "老师"
                     other = ("女" if query.teacher_gender == "男" else "男") + "老师"
-                    if wanted not in req or other in req or "男女不限" in req:
+                    flexible = ("男女不限" in req or "不限性别" in req
+                                or "性别不限" in req)
+                    # 要求行里得写了目标性别或「男女不限」，写了相反性别的排除。
+                    if other in req or not (wanted in req or flexible):
                         continue
             # 每周次数：客户明确说了次数时，单子正文必须写明相同次数才命中；
             # 没写频次的单子不能猜，一律排除。
@@ -349,6 +354,16 @@ def to_matches(entries: list[WorkEntry], limit: int = 3) -> list[WorkMatch]:
         WorkMatch(name=entry.name, title=entry.title, text=entry.text, score=10.0)
         for entry in entries[:limit]
     ]
+
+
+def _teacher_gender_text(text: str) -> str:
+    """取单子里明确写老师性别的那几行（【要求】行）。
+
+    有些单子把「女孩」「女学生」写在【学生】里，那不是老师性别要求；
+    没有【要求】行时才回退到全文。
+    """
+    lines = [line for line in (text or "").splitlines() if "要求" in line]
+    return " ".join(lines) if lines else (text or "")
 
 
 def _first_line(content: str) -> str:

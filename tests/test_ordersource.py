@@ -68,8 +68,10 @@ class OrderSourceTests(unittest.TestCase):
         self.assertEqual(q.teacher_gender, "男")
         self.assertIn("小学", q.grades)
         entries = source.fetch(q, today=date(2026, 12, 3))
-        self.assertEqual(len(entries), 1)
+        # 男老师单 + 男女不限单都符合；北京单、女老师单、过期单排除。
+        self.assertEqual(len(entries), 2)
         self.assertIn("小三英语", entries[0].text)
+        self.assertIn("小四数学", entries[1].text)
 
     def test_beijing_city_is_recognized_and_shenzhen_orders_rejected(self):
         """问北京的单不能返回深圳单；city_id 用接口确认过的 1。"""
@@ -106,6 +108,40 @@ class OrderSourceTests(unittest.TestCase):
         entries = source.fetch(q, today=date(2026, 12, 3))
         self.assertEqual(len(entries), 1)
         self.assertIn("一周五次", entries[0].text)
+
+    def test_teacher_gender_allows_flexible_order(self):
+        """问男老师：「男女不限」的单也算符合，要求女老师的单排除。"""
+        rows = [
+            {"id": "1", "content": "【Z深圳福田小五数学】\n【要求】女老师",
+             "create_time": "2026-12-03 10:00:00", "city": {"name": "深圳市"}},
+            {"id": "2", "content": "【Z深圳南山小三英语】\n【要求】男女不限",
+             "create_time": "2026-12-03 09:00:00", "city": {"name": "深圳市"}},
+            {"id": "3", "content": "【Z深圳罗湖小一数学】\n【要求】男老师，有经验",
+             "create_time": "2026-12-03 09:30:00", "city": {"name": "深圳市"}},
+        ]
+        source = OrderSource(fetcher=lambda url: {"data": rows, "total": 3})
+        q = parse_query("有适合男老师的家教单吗", today=date(2026, 12, 3))
+        entries = source.fetch(q, today=date(2026, 12, 3))
+        titles = [entry.title for entry in entries]
+        self.assertIn("【Z深圳南山小三英语】", titles)
+        self.assertIn("【Z深圳罗湖小一数学】", titles)
+        self.assertNotIn("【Z深圳福田小五数学】", titles)
+
+    def test_teacher_gender_structured_field_allows_flexible(self):
+        """结构性 teacher_gender 字段写「不限」时，问男老师也要命中。"""
+        rows = [
+            {"id": "1", "content": "【Z深圳南山小三英语】\n【要求】男女不限",
+             "create_time": "2026-12-03 09:00:00", "city": {"name": "深圳市"},
+             "teacher_gender": "不限"},
+            {"id": "2", "content": "【Z深圳福田小五数学】\n【要求】女老师",
+             "create_time": "2026-12-03 10:00:00", "city": {"name": "深圳市"},
+             "teacher_gender": "女"},
+        ]
+        source = OrderSource(fetcher=lambda url: {"data": rows, "total": 2})
+        q = parse_query("有适合男老师的家教单吗", today=date(2026, 12, 3))
+        titles = [entry.title for entry in source.fetch(q, today=date(2026, 12, 3))]
+        self.assertIn("【Z深圳南山小三英语】", titles)
+        self.assertNotIn("【Z深圳福田小五数学】", titles)
 
     def test_mention_only_query_has_no_filter(self):
         q = parse_query("@小糯", today=date(2026, 12, 3))

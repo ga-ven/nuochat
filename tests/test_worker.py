@@ -87,6 +87,22 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("输出硬规则", kwargs["work_context"])
         self.assertNotIn("【薪酬】", kwargs["work_context"])
 
+    def test_api_mode_does_not_fall_back_to_local_orders(self):
+        """接口模式没命中时不再回退本地工作资料区，避免发出过期/错误单。"""
+        order = "【H深圳南山初二数学】\n【要求】男女不限"
+        worker = self.make_worker()
+        worker.config = replace(
+            worker.config,
+            order_source="api",
+            training_document_name="深圳上门家教单_1201.md",
+            training_document_text=f"## [2026-12-01] 上门家教\n{order}",
+        )
+        worker.order_source = Mock()
+        worker.order_source.fetch.return_value = []
+        matches = worker._find_work_matches("有没有深圳南山的初二数学单")
+        self.assertEqual(matches, [])
+        worker.order_source.fetch.assert_called_once()
+
     def test_same_question_with_ocr_name_jitter_not_replied_twice(self):
         """同一条消息 OCR 昵称抖动（lily/liyO）不能触发两次回复。"""
         worker = self.make_worker()

@@ -98,6 +98,30 @@ class WorkDataTests(unittest.TestCase):
         matches = search_work_entries(entries, "深圳 司机")
         self.assertEqual([item.title for item in matches], ["深圳司机招聘"])
 
+    def test_search_filters_teacher_gender(self):
+        """客户问「男老师的家教单」，要求女老师的单不能发出去。"""
+        entries = [
+            WorkEntry("单子.md", "🔥小五数学（福田）",
+                      "【学生】女孩\n【要求】女老师，英语好"),
+            WorkEntry("单子.md", "🍊小一数学（罗湖）",
+                      "【学生】男孩\n【要求】男老师，有经验"),
+            WorkEntry("单子.md", "🍇小三英语（南山）",
+                      "【学生】女孩\n【要求】男女不限"),
+        ]
+        matches = search_work_entries(entries, "有适合男老师的家教单吗")
+        # 男老师单 + 男女不限单都符合；女老师单必须排除。
+        self.assertEqual([item.title for item in matches],
+                         ["🍊小一数学（罗湖）", "🍇小三英语（南山）"])
+
+    def test_gender_filter_ignores_student_gender(self):
+        """单子写「女学生」但要求「男老师」时，问男老师应命中。"""
+        entries = [
+            WorkEntry("单子.md", "小一数学（罗湖）",
+                      "【学生】女孩\n【要求】男老师，有经验"),
+        ]
+        matches = search_work_entries(entries, "有男老师的家教单吗")
+        self.assertEqual(len(matches), 1)
+
     def test_search_matches_weekly_times_only_when_order_states_it(self):
         """客户说一周 5 次：单子必须写明一周 5 次才算匹配。"""
         entries = [

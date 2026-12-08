@@ -88,6 +88,25 @@ _WEEKLY_IN_ORDER_RE = re.compile(
 _CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
               "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 
+# 老师性别要求：只看单子「要求」行，避免把「女学生」当成「女老师」。
+_GENDER_LINE_RE = re.compile(r"要求|教师要求|家教要求|老师要求")
+_TEACHER_GENDER_RE = re.compile(r"(男|女)\s*(?:老师|教师|教员|导师)")
+
+
+def _teacher_gender_text(entry):
+    """取单子里明确写老师性别的那几行（【要求】行）。"""
+    lines = [line for line in entry.text.splitlines() if _GENDER_LINE_RE.search(line)]
+    return " ".join(lines) if lines else entry.text
+
+
+def _teacher_gender(entry):
+    """单子要求的老师性别：男/女/不限；没写返回空。"""
+    text = _teacher_gender_text(entry)
+    if "男女不限" in text or "不限性别" in text or "性别不限" in text:
+        return "不限"
+    match = _TEACHER_GENDER_RE.search(text)
+    return match.group(1) if match else ""
+
 
 def _cn_digit(token):
     token = (token or "").strip()
@@ -339,6 +358,12 @@ def search_work_entries(entries, query, max_items=DEFAULT_MAX_ITEMS,
         return []
     wanted_subjects = {word for word in _SUBJECT_WORDS if word in (query or "")}
     wanted_weekly = _query_weekly_times(query)
+    # 客户点名「男老师/女老师」时，单子要求性别不符的不能发出去。
+    wanted_gender = ""
+    if "女老师" in (query or "") or "女教师" in (query or ""):
+        wanted_gender = "女"
+    elif "男老师" in (query or "") or "男教师" in (query or ""):
+        wanted_gender = "男"
     # 客户在问家教时（点明家教/辅导/老师，或提到学科、学段），
     # 非教学类单子一律排除，避免把司机/招聘单当成相关单发出去。
     tutoring_intent = bool(
@@ -354,7 +379,10 @@ def search_work_entries(entries, query, max_items=DEFAULT_MAX_ITEMS,
             continue
         haystack = f"{entry.title}\n{entry.text}".lower()
         hits = [token for token in tokens if token in haystack]
-        if not hits:
+        # 客户问性别时，写「男女不限」的单即使不含提问字样也算符合，
+        # 否则它会因「一个 token 都没命中」被提前剪掉、漏发。
+        gender_flexible = bool(wanted_gender) and _teacher_gender(entry) == "不限"
+        if not hits and not gender_flexible:
             continue
         entry_text = f"{entry.title}\n{entry.text}"
         if tutoring_intent and _NON_TUTORING_RE.search(entry_text):
@@ -365,6 +393,11 @@ def search_work_entries(entries, query, max_items=DEFAULT_MAX_ITEMS,
         # 问每周次数时，单子正文必须写明相同次数；没写频次的不猜。
         if wanted_weekly and not _weekly_matches(wanted_weekly, entry.text):
             continue
+        # 问老师性别时，单子要求行必须写同一性别或「男女不限」；没写的都不算。
+        if wanted_gender:
+            entry_gender = _teacher_gender(entry)
+            if entry_gender not in (wanted_gender, "不限"):
+                continue
         score = float(len(hits))
         # 标题命中权重更高：标题通常就是「单号 3 · 初二数学」这类关键索引。
         score += sum(2.0 for token in hits if token in entry.title.lower())
@@ -379,7 +412,7 @@ def search_work_entries(entries, query, max_items=DEFAULT_MAX_ITEMS,
             if not entry_grades and _NON_TUTORING_RE.search(
                     f"{entry.title}\n{entry.text}"):
                 continue
-        if score < min_score:
+        if score < min_score and not gender_flexible:
             continue
         scored.append((score, entry, hits))
     scored.sort(key=lambda item: (-item[0], item[1].name, item[1].title))

@@ -1431,24 +1431,23 @@ class CopilotWorker(QObject):
         """按配置的单子来源检索；返回 WorkMatch 列表，并记录本次来源。"""
         import logging
         self._last_match_source = "local"
-        source = getattr(self.config, "order_source", "api_fallback")
-        local = lambda: search_work_entries(
-            load_work_entries(extra_document=(
-                self.config.training_document_name,
-                self.config.training_document_text,
-            )),
-            query,
-        )
+        source = getattr(self.config, "order_source", "api")
+        if source != "local":
+            self._last_match_source = "api"
         if source == "local":
-            return local()
-        # 接口模式：按提问实时抓 + 筛，失败直接回退（api 模式则返回空）。
+            return search_work_entries(
+                load_work_entries(extra_document=(
+                    self.config.training_document_name,
+                    self.config.training_document_text,
+                )),
+                query,
+            )
+        # 接口模式：按提问实时抓 + 筛，不再回退本地工作资料区。
         # 没有明确筛选线索（如只发「@小糯」）时不查接口，避免历史问单被误触发。
         try:
             parsed = parse_query(query)
             if not parsed.has_filter():
-                if source == "api":
-                    return []
-                return local()
+                return []
             if not parsed.city_id:
                 # 没提城市时不抓全国（会把北京等外地单发出来），
                 # 老师组业务在深圳，默认按深圳检索。
@@ -1460,9 +1459,7 @@ class CopilotWorker(QObject):
                 return to_matches(entries)
         except Exception as error:
             logging.getLogger(__name__).warning("单子接口检索失败：%s", error)
-        if source == "api":
-            return []
-        return local()
+        return []
 
     def _generate_reply(
         self, instance_id, title, source_text, lines, images=None, references=None,
@@ -1506,7 +1503,7 @@ class CopilotWorker(QObject):
         content_summary = _format_content_references(references)
         if content_summary:
             recognized_text += "\n\n【外部内容】\n" + content_summary
-        # 单子来源：接口优先（按提问实时筛选）、本地工作资料区兜底。
+        # 单子来源：按配置走接口或本地；接口模式没有命中时不再回退本地。
         # 只用本轮真正的新消息做检索，不能拿列表预览里的历史提问，
         # 否则客户只发「@小糯」也会被历史「问单子」触发、把单子带出来。
         query_text = next(
