@@ -1594,7 +1594,7 @@ class WorkerTests(unittest.TestCase):
                 patch("nuochat.worker.automation.send_filled_reply") as send:
             worker._send(draft)
         fill.assert_called_once_with("wechat:1:2", area, "建议回复")
-        send.assert_called_once_with("wechat:1:2", area)
+        send.assert_called_once_with("wechat:1:2", area, expected="建议回复")
         self.assertFalse(worker.guard.check("客户甲", "客户问题").allowed)
         self.assertTrue(worker.memory.get("客户甲").is_sent_text("建议回复"))
         self.assertFalse(worker.memory.get("客户乙").is_sent_text("建议回复"))
@@ -1803,7 +1803,8 @@ class WorkerTests(unittest.TestCase):
             "request-1", "wechat:1:2", "客户甲",
             LONG_FIRST + LONG_SECOND + LONG_THIRD, "客户问题")
         worker.drafts[draft.request_id] = draft
-        worker._snapshot = Mock(return_value=(Mock(instance_id="wechat:1:2"), None, Mock()))
+        worker._snapshot = Mock(return_value=(
+            Mock(instance_id="wechat:1:2", hwnd=0x1234), None, Mock()))
         worker._get_ocr = Mock()
         worker._get_ocr.return_value.title.return_value = "客户甲"
         drafts = []
@@ -1811,9 +1812,12 @@ class WorkerTests(unittest.TestCase):
         with patch("nuochat.worker.automation.fill_reply"), \
                 patch("nuochat.worker.automation.send_filled_reply",
                       side_effect=[None, RuntimeError("输入失败")]), \
+                patch("nuochat.worker.automation.clear_input") as clear, \
                 patch("nuochat.worker.random.uniform", return_value=2.0), \
                 patch("nuochat.worker.time.sleep"):
             worker._send(draft)
+        # 没发出去的第二段已填入，失败时必须清空输入框，防止重发时拼接重复。
+        clear.assert_called_once_with(0x1234)
         expected_chunks = split_reply_chunks(draft.text)
         self.assertEqual(worker.drafts[draft.request_id].next_step, 1)
         self.assertEqual(worker.drafts[draft.request_id].remaining_text, expected_chunks[1])
@@ -2023,7 +2027,7 @@ class DeliveryWorkerTests(unittest.TestCase):
 
         self.assertTrue(sent)
         fill.assert_called_once_with("wechat:1:2", area, "说明。")
-        send.assert_called_once_with("wechat:1:2", area)
+        send.assert_called_once_with("wechat:1:2", area, expected="说明。")
         worker._send_artifact.assert_called_once_with(
             "wechat:1:2", "客户甲", area, artifact,
         )

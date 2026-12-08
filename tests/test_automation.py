@@ -47,6 +47,22 @@ class AutomationTests(unittest.TestCase):
             [0x100, 0x100, 0x101, 0x101],
         )
 
+    def test_input_matches_detects_truncated_text(self):
+        """输入框只剩开头几个字时不能算完整，避免把残句发出去。"""
+        expected = "暂时没查到适合男老师的单呢，你可以补充下想接的地区和科目吗？"
+        self.assertFalse(automation.input_matches("暂时没查到适合男老师", expected))
+        self.assertTrue(automation.input_matches(expected, expected))
+        # 换行/空格差异不算缺字。
+        self.assertTrue(automation.input_matches(
+            "暂时没查到适合男老师的单呢，你可以补充下想接的地区和科目吗？",
+            "暂时没查到适合男老师的单呢，\n你可以补充下想接的地区和科目吗？"))
+        # @提及会在正文前插入「@昵称」。
+        self.assertTrue(automation.input_matches("@Tiger " + expected, expected))
+        # 微信表情码可能被转成单个表情字符，允许少量长度容差。
+        self.assertTrue(automation.input_matches("好🙂", "好[愉快]"))
+        # 短句缺字也必须拦下。
+        self.assertFalse(automation.input_matches("好的", "好的我看看"))
+
     def test_multiline_fill_activates_and_uses_real_paste(self):
         # 微信后台窗口不响应 WM_PASTE，多行必须短暂激活 + 真实 Ctrl+V。
         with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
@@ -134,6 +150,35 @@ class AutomationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "发送按钮"):
                 automation.send_filled_reply("wechat:100:200", self.area)
         user32.SendMessageW.assert_not_called()
+
+    def test_send_stops_when_input_text_is_incomplete(self):
+        """输入框只剩半截文字时不能点发送，避免发出残句。"""
+        with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
+                patch("nuochat.automation.u32") as user32, \
+                patch("nuochat.automation.read_input_text",
+                      return_value="暂时没查到适合男老师"), \
+                patch("nuochat.automation.grab") as grab, \
+                patch("nuochat.automation.time.sleep"):
+            user32.IsIconic.return_value = False
+            with self.assertRaisesRegex(RuntimeError, "不完整"):
+                automation.send_filled_reply(
+                    "wechat:100:200", self.area,
+                    expected="暂时没查到适合男老师的单呢，你可以补充下想接的地区和科目吗？")
+        grab.assert_not_called()
+        user32.SendMessageW.assert_not_called()
+
+    def test_send_without_expected_text_skips_verification(self):
+        """未传 expected 的调用（如旧调用方）不触发输入框核对。"""
+        with patch("nuochat.automation.resolve_instance", return_value=self.instance), \
+                patch("nuochat.automation.u32") as user32, \
+                patch("nuochat.automation.read_input_text") as read, \
+                patch("nuochat.automation.grab", return_value=(np.zeros((700, 1000, 3), np.uint8), None)), \
+                patch("nuochat.automation._send_button_position", return_value=(900, 500)), \
+                patch("nuochat.automation._click_client_sync"), \
+                patch("nuochat.automation.time.sleep"):
+            user32.IsIconic.return_value = False
+            automation.send_filled_reply("wechat:100:200", self.area)
+        read.assert_not_called()
 
     def test_background_click_failure_stops_fill(self):
         with patch("nuochat.automation.resolve_instance", return_value=self.instance), \

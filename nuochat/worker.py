@@ -1837,6 +1837,8 @@ class CopilotWorker(QObject):
             return False
         steps = draft.steps
         next_index = max(0, min(draft.next_step, len(steps)))
+        text_filled = False
+        instance = None
         try:
             if draft.uncertain_step == next_index:
                 self.signals.status.emit(
@@ -1896,7 +1898,12 @@ class CopilotWorker(QObject):
                         )
                     else:
                         automation.fill_reply(draft.instance_id, area, value)
-                    automation.send_filled_reply(draft.instance_id, area)
+                    text_filled = True
+                    # 发送前由 automation 核对输入框内容：缺字（焦点被抢、
+                    # 手动回车等）就抛错停下，绝不把半截内容当成完整消息发出。
+                    automation.send_filled_reply(
+                        draft.instance_id, area, expected=value)
+                    text_filled = False
                     self.memory.get(draft.title).remember_sent_text(value)
                 else:
                     self.signals.status.emit(
@@ -1916,6 +1923,12 @@ class CopilotWorker(QObject):
             self.signals.draft_resolved.emit(draft.request_id, True)
             return True
         except Exception as error:
+            # 已填入但没发出去的文字要清掉，避免下次重发时拼接成重复内容。
+            if text_filled and instance is not None:
+                try:
+                    automation.clear_input(instance.hwnd)
+                except Exception:
+                    pass
             uncertain = next_index if isinstance(error, ArtifactVerificationError) else -1
             self.signals.log.emit("发送", f"{draft.title}：发送失败（{error}）")
             pending = replace(

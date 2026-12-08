@@ -28,6 +28,8 @@ u32.EmptyClipboard.argtypes = []
 u32.EmptyClipboard.restype = wintypes.BOOL
 u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
 u32.SetClipboardData.restype = wintypes.HANDLE
+u32.GetClipboardData.argtypes = [wintypes.UINT]
+u32.GetClipboardData.restype = wintypes.HANDLE
 u32.CloseClipboard.argtypes = []
 u32.CloseClipboard.restype = wintypes.BOOL
 k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
@@ -378,6 +380,98 @@ def _set_text_clipboard(text):
             u32.CloseClipboard()
 
 
+_COMPARE_STRIP = re.compile(r"[\s\u200b\u200c\u200d\ufeff]+")
+_EMOJI_CODE = re.compile(r"\[[^\[\]]{1,4}\]")
+
+
+def _get_text_clipboard():
+    """读取系统剪贴板里的纯文本；没有文本或读取失败返回空串。"""
+    opened = False
+    pointer = None
+    try:
+        for _ in range(8):
+            if u32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.05)
+        if not opened:
+            return ""
+        handle = u32.GetClipboardData(_CF_UNICODETEXT)
+        if not handle:
+            return ""
+        pointer = k32.GlobalLock(handle)
+        if not pointer:
+            return ""
+        return ctypes.wstring_at(pointer)
+    finally:
+        if pointer:
+            k32.GlobalUnlock(pointer)
+        if opened:
+            u32.CloseClipboard()
+
+
+def read_input_text(hwnd):
+    """读取微信输入框当前文字，用于发送前核对内容是否完整。
+
+    通过 Ctrl+A / Ctrl+C 走剪贴板读取；读完把原来的文本剪贴板还回去。
+    输入框不受支持或剪贴板被占用时返回空串。
+    """
+    previous = _get_text_clipboard()
+    copied = ""
+    for _ in range(2):
+        _window_key(hwnd, 0x11)
+        _window_key(hwnd, 0x41)
+        _window_key(hwnd, 0x41, key_up=True)
+        _window_key(hwnd, 0x11, key_up=True)
+        time.sleep(0.05)
+        _window_key(hwnd, 0x11)
+        _window_key(hwnd, 0x43)
+        _window_key(hwnd, 0x43, key_up=True)
+        _window_key(hwnd, 0x11, key_up=True)
+        time.sleep(0.08)
+        copied = _get_text_clipboard()
+        if copied:
+            break
+    if previous and copied != previous:
+        try:
+            _set_text_clipboard(previous)
+        except RuntimeError:
+            pass
+    return copied
+
+
+def clear_input(hwnd):
+    """清空输入框，避免残留的半截文字拼进下一次发送。"""
+    _window_key(hwnd, 0x11)
+    _window_key(hwnd, 0x41)
+    _window_key(hwnd, 0x41, key_up=True)
+    _window_key(hwnd, 0x11, key_up=True)
+    _window_key(hwnd, 0x2E)
+    _window_key(hwnd, 0x2E, key_up=True)
+    time.sleep(0.05)
+
+
+def input_matches(actual, expected):
+    """输入框内容是否完整包含预期正文。
+
+    @提及会在正文前插入「@昵称」，所以按包含判断；微信表情会把
+    「[愉快]」转成单个表情字符，因此有表情码时给少量长度容差。
+    明显缺字（例如只打出开头几个字）一律视为不完整。
+    """
+    core = _COMPARE_STRIP.sub("", expected or "")
+    seen = _COMPARE_STRIP.sub("", actual or "")
+    if not core:
+        return True
+    if core in seen:
+        return True
+    code = _EMOJI_CODE.search(core)
+    allowance = max(4, len(core) // 10) if code else 0
+    head = min(len(core), 8)
+    if code:
+        head = min(head, code.start())
+    return seen[:head] == core[:head] and len(seen) >= len(core) - allowance
+
+
 def _restore_pending_foreground():
     """发送完成后把前台还给原本的窗口；没有待恢复项时什么都不做。"""
     global _pending_foreground_restore
@@ -445,13 +539,21 @@ def _send_button_position(frame, area):
     return x, y
 
 
-def send_filled_reply(instance_id, area):
+def send_filled_reply(instance_id, area, expected=None):
     try:
         instance = resolve_instance(instance_id)
         if u32.IsIconic(instance.hwnd):
             raise RuntimeError("微信窗口已最小化，请恢复窗口后再发送；程序不会自动弹出窗口")
         # 输入完到点发送之间留一段“看一眼再发”的停顿，避免零延迟发出。
         time.sleep(random.uniform(0.4, 1.2))
+        # 核对输入框：用户中途点击/滚动、手动回车都可能只打进半截文字，
+        # 直接点发送会把残句发出去，因此缺字时抛错交给上层转待审核。
+        if expected:
+            typed = read_input_text(instance.hwnd)
+            if not typed or not input_matches(typed, expected):
+                detail = "没有读到已填入的文字" if not typed else "文字不完整"
+                raise RuntimeError(
+                    f"输入框{detail}（可能被其他操作打断），已停止发送")
         frame, _ = grab(instance.hwnd)
         if frame is None:
             raise RuntimeError("发送前画面抓取失败，请手动确认后发送")
