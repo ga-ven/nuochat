@@ -9,6 +9,7 @@ from unittest.mock import ANY, Mock, call, patch
 import cv2
 import numpy as np
 
+from nuochat import automation
 from nuochat.chat import TEST_CHAT_TITLE, message_key
 from nuochat.config import AppConfig
 from nuochat.content import (
@@ -102,6 +103,46 @@ class WorkerTests(unittest.TestCase):
         matches = worker._find_work_matches("有没有深圳南山的初二数学单")
         self.assertEqual(matches, [])
         worker.order_source.fetch.assert_called_once()
+
+    def test_incomplete_input_is_retyped_once_before_giving_up(self):
+        """输入框内容不完整时清空重打一次，第二次成功仍算发送成功。"""
+        worker = self.make_worker()
+        draft = ReplyDraft("request-1", "wechat:1:2", "客户甲", "建议回复", "客户问题")
+        worker.drafts[draft.request_id] = draft
+        worker._snapshot = Mock(return_value=(
+            Mock(instance_id="wechat:1:2", hwnd=0x1234), None, Mock()))
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.return_value = "客户甲"
+        with patch("nuochat.worker.automation.fill_reply") as fill, \
+                patch("nuochat.worker.automation.send_filled_reply",
+                      side_effect=[automation.InputVerificationError("输入框文字不完整"), None]) as send, \
+                patch("nuochat.worker.automation.clear_input") as clear, \
+                patch("nuochat.worker.time.sleep"):
+            self.assertTrue(worker._send(draft))
+        self.assertEqual(fill.call_count, 2)
+        self.assertEqual(send.call_count, 2)
+        clear.assert_called_once_with(0x1234)
+        self.assertNotIn(draft.request_id, worker.drafts)
+
+    def test_incomplete_input_twice_aborts_to_review(self):
+        """重打一次仍不完整才放弃，草稿保留待审核。"""
+        worker = self.make_worker()
+        draft = ReplyDraft("request-1", "wechat:1:2", "客户甲", "建议回复", "客户问题")
+        worker.drafts[draft.request_id] = draft
+        worker._snapshot = Mock(return_value=(
+            Mock(instance_id="wechat:1:2", hwnd=0x1234), None, Mock()))
+        worker._get_ocr = Mock()
+        worker._get_ocr.return_value.title.return_value = "客户甲"
+        drafts = []
+        worker.signals.draft.connect(drafts.append)
+        with patch("nuochat.worker.automation.fill_reply"), \
+                patch("nuochat.worker.automation.send_filled_reply",
+                      side_effect=automation.InputVerificationError("输入框文字不完整")), \
+                patch("nuochat.worker.automation.clear_input"), \
+                patch("nuochat.worker.time.sleep"):
+            self.assertFalse(worker._send(draft))
+        self.assertIn(draft.request_id, worker.drafts)
+        self.assertEqual(len(drafts), 1)
 
     def test_same_question_with_ocr_name_jitter_not_replied_twice(self):
         """同一条消息 OCR 昵称抖动（lily/liyO）不能触发两次回复。"""

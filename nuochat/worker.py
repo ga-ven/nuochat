@@ -1892,18 +1892,30 @@ class CopilotWorker(QObject):
                     elif at_target:
                         self.signals.log.emit(
                             "发送", f"{draft.title}：正在触发真实 @ 提及：{at_target}")
-                    if at_target:
-                        automation.fill_reply(
-                            draft.instance_id, area, value, at_target=at_target,
-                        )
-                    else:
-                        automation.fill_reply(draft.instance_id, area, value)
-                    text_filled = True
-                    # 发送前由 automation 核对输入框内容：缺字（焦点被抢、
-                    # 手动回车等）就抛错停下，绝不把半截内容当成完整消息发出。
-                    automation.send_filled_reply(
-                        draft.instance_id, area, expected=value)
-                    text_filled = False
+                    for fill_attempt in range(2):
+                        if at_target:
+                            automation.fill_reply(
+                                draft.instance_id, area, value, at_target=at_target,
+                            )
+                        else:
+                            automation.fill_reply(draft.instance_id, area, value)
+                        text_filled = True
+                        # 发送前由 automation 核对输入框内容：缺字（焦点被抢、
+                        # 手动回车等）就抛错，清空重打一次，仍不完整才放弃。
+                        try:
+                            automation.send_filled_reply(
+                                draft.instance_id, area, expected=value)
+                        except automation.InputVerificationError as error:
+                            automation.clear_input(instance.hwnd)
+                            text_filled = False
+                            if fill_attempt >= 1:
+                                raise
+                            self.signals.log.emit(
+                                "发送", f"{draft.title}：{error}，清空后重打一次")
+                            time.sleep(0.6)
+                            continue
+                        text_filled = False
+                        break
                     self.memory.get(draft.title).remember_sent_text(value)
                 else:
                     self.signals.status.emit(

@@ -384,6 +384,10 @@ _COMPARE_STRIP = re.compile(r"[\s\u200b\u200c\u200d\ufeff]+")
 _EMOJI_CODE = re.compile(r"\[[^\[\]]{1,4}\]")
 
 
+class InputVerificationError(RuntimeError):
+    """输入框里的文字与预期不一致（缺字、残留或被其他操作打断）。"""
+
+
 def _get_text_clipboard():
     """读取系统剪贴板里的纯文本；没有文本或读取失败返回空串。"""
     opened = False
@@ -418,17 +422,17 @@ def read_input_text(hwnd):
     """
     previous = _get_text_clipboard()
     copied = ""
-    for _ in range(2):
+    for _ in range(3):
         _window_key(hwnd, 0x11)
         _window_key(hwnd, 0x41)
         _window_key(hwnd, 0x41, key_up=True)
         _window_key(hwnd, 0x11, key_up=True)
-        time.sleep(0.05)
+        time.sleep(0.06)
         _window_key(hwnd, 0x11)
         _window_key(hwnd, 0x43)
         _window_key(hwnd, 0x43, key_up=True)
         _window_key(hwnd, 0x11, key_up=True)
-        time.sleep(0.08)
+        time.sleep(0.12)
         copied = _get_text_clipboard()
         if copied:
             break
@@ -552,8 +556,9 @@ def send_filled_reply(instance_id, area, expected=None):
             typed = read_input_text(instance.hwnd)
             if not typed or not input_matches(typed, expected):
                 detail = "没有读到已填入的文字" if not typed else "文字不完整"
-                raise RuntimeError(
-                    f"输入框{detail}（可能被其他操作打断），已停止发送")
+                raise InputVerificationError(
+                    f"输入框{detail}（预期 {len(expected)} 字，"
+                    f"实读 {len(typed)} 字：{typed[:20]}），已停止发送")
         frame, _ = grab(instance.hwnd)
         if frame is None:
             raise RuntimeError("发送前画面抓取失败，请手动确认后发送")
